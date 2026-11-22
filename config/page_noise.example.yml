@@ -1,0 +1,23 @@
+# Website sections that aren't regulation text (CHG-025). A heading that matches a
+# pattern (the whole heading, ignoring case) is left out together with everything
+# under it, up to the next heading; the run lists the characters removed.
+# Copy to config/page_noise.yml to change the list. Patterns are regular
+# expressions. Only crawled pages and plain text use this list; files (PDF, Word)
+# have their page noise marked by UC-108's reader.
+
+default:
+  - "related links?"
+  - "in this (guidance|guide|section|page)"
+  - "on this page"
+  - "share this page"
+  - "(table of )?contents"
+  - "date modified:?.*"
+  - "report a problem.*"
+  - "was this page helpful\\??"
+  - "consultation status:.*"
+  - "subscribe.*"
+  - "current as of .*"                                  # a consolidation date line given as a heading
+  - "(pdf|html|docx?|xlsx?)\\s*[\\d.,]+\\s*(kb|mb)"       # a download link's label: 'PDF 1.86 MB'
+
+# Per regulator (the `regulator` the caller passes, lower case):
+regulators: {}

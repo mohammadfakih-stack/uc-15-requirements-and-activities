@@ -1,0 +1,178 @@
+"""The job file: one local SQLite file (part of Python; created on first start, nothing to set up) holding a row per
+job and each key's spend per day. It never holds the documents: a job cut off by a restart is marked interrupted
+and the caller sends it again. Results contain document text, so they are deleted after `result_days`, or
+`collected_grace_minutes` after first collected.
+
+Serves one service process. Several copies behind a load balancer need a shared store with the same methods."""
+import json
+import os
+import secrets
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    caller TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    idempotency_key TEXT,
+    input_sha256 TEXT NOT NULL,
+    regulation_id INTEGER,
+    request_id TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    collected_at TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    status TEXT,
+    error TEXT,
+    result TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency ON jobs (caller, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_regulation ON jobs (regulation_id, state);
+CREATE TABLE IF NOT EXISTS spend (caller TEXT NOT NULL, day TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0,
+                                  PRIMARY KEY (caller, day));
+CREATE TABLE IF NOT EXISTS service (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+_PUBLIC = ("job_id", "kind", "state", "regulation_id", "created_at", "started_at", "finished_at", "cost_usd",
+           "model_calls", "status", "error")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+class JobStore:
+    def __init__(self, data_dir: str):
+        os.makedirs(data_dir, exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(os.path.join(data_dir, "jobs.sqlite3"), check_same_thread=False,
+                                   isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(_SCHEMA)
+
+    def _q(self, sql: str, args=()):
+        with self._lock:
+            return self._db.execute(sql, args).fetchall()
+
+    def _one(self, sql: str, args=()):
+        rows = self._q(sql, args)
+        return rows[0] if rows else None
+
+    # ---- jobs ------------------------------------------------------------------------------------------------- #
+    def create(self, caller: str, kind: str, input_sha256: str, idempotency_key: Optional[str],
+               regulation_id: Optional[int], request_id: str):
+        """(job, created): an existing job when this caller already used the idempotency key."""
+        with self._lock:
+            if idempotency_key:
+                row = self._db.execute("SELECT * FROM jobs WHERE caller = ? AND idempotency_key = ?",
+                                       (caller, idempotency_key)).fetchone()
+                if row:
+                    return dict(row), False
+            job_id = secrets.token_hex(8)
+            self._db.execute(
+                "INSERT INTO jobs (job_id, caller, kind, state, idempotency_key, input_sha256, regulation_id, "
+                "request_id, created_at) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+                (job_id, caller, kind, idempotency_key, input_sha256, regulation_id, request_id, now()))
+            return dict(self._db.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()), True
+
+    def get(self, job_id: str) -> Optional[dict]:
+        row = self._one("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
+        return dict(row) if row else None
+
+    @staticmethod
+    def public(job: dict) -> dict:
+        return {k: job[k] for k in _PUBLIC}
+
+    def active_for_regulation(self, regulation_id: int) -> Optional[str]:
+        row = self._one("SELECT job_id FROM jobs WHERE regulation_id = ? AND state IN ('queued', 'running')",
+                        (regulation_id,))
+        return row["job_id"] if row else None
+
+    def start(self, job_id: str) -> bool:
+        """queued -> running; False if it was cancelled meanwhile."""
+        with self._lock:
+            cur = self._db.execute("UPDATE jobs SET state = 'running', started_at = ? WHERE job_id = ? "
+                                   "AND state = 'queued' AND cancel_requested = 0", (now(), job_id))
+            return cur.rowcount == 1
+
+    def finish(self, job_id: str, state: str, status: Optional[str] = None, error: Optional[str] = None,
+               result: Optional[dict] = None) -> None:
+        self._q("UPDATE jobs SET state = ?, status = ?, error = ?, result = ?, finished_at = ? WHERE job_id = ?",
+                (state, status, error, json.dumps(result, ensure_ascii=False, default=str) if result is not None
+                 else None, now(), job_id))
+
+    def request_cancel(self, job_id: str) -> str:
+        """Marks the job; a queued one is cancelled at once, a running one stops before its next model call.
+        Returns the job's state afterwards."""
+        with self._lock:
+            self._db.execute("UPDATE jobs SET cancel_requested = 1 WHERE job_id = ?", (job_id,))
+            self._db.execute("UPDATE jobs SET state = 'cancelled', finished_at = ?, error = 'cancelled' "
+                             "WHERE job_id = ? AND state = 'queued'", (now(), job_id))
+            return self._db.execute("SELECT state FROM jobs WHERE job_id = ?", (job_id,)).fetchone()["state"]
+
+    def cancel_requested(self, job_id: str) -> bool:
+        row = self._one("SELECT cancel_requested FROM jobs WHERE job_id = ?", (job_id,))
+        return bool(row and row["cancel_requested"])
+
+    def result(self, job_id: str) -> Optional[dict]:
+        row = self._one("SELECT result FROM jobs WHERE job_id = ?", (job_id,))
+        return json.loads(row["result"]) if row and row["result"] else None
+
+    def mark_collected(self, job_id: str) -> None:
+        self._q("UPDATE jobs SET collected_at = ? WHERE job_id = ? AND collected_at IS NULL", (now(), job_id))
+
+    def interrupt_unfinished(self) -> int:
+        """At start-up: jobs a restart cut off. The caller sends them again."""
+        with self._lock:
+            return self._db.execute("UPDATE jobs SET state = 'interrupted', finished_at = ?, "
+                                    "error = 'the service restarted; send the job again' "
+                                    "WHERE state IN ('queued', 'running')", (now(),)).rowcount
+
+    def purge(self, result_days: float, grace_minutes: float) -> int:
+        """Deletes stored results past their time (the job rows stay, without the result)."""
+        old = (datetime.now(timezone.utc) - timedelta(days=result_days)).isoformat(timespec="seconds")
+        collected = (datetime.now(timezone.utc) - timedelta(minutes=grace_minutes)).isoformat(timespec="seconds")
+        with self._lock:
+            return self._db.execute("UPDATE jobs SET result = NULL WHERE result IS NOT NULL AND "
+                                    "(finished_at < ? OR (collected_at IS NOT NULL AND collected_at < ?))",
+                                    (old, collected)).rowcount
+
+    # ---- spend ------------------------------------------------------------------------------------------------ #
+    def add_call(self, job_id: str, caller: str, cost: float) -> None:
+        with self._lock:
+            self._db.execute("UPDATE jobs SET cost_usd = cost_usd + ?, model_calls = model_calls + 1 "
+                             "WHERE job_id = ?", (cost, job_id))
+            self._db.execute("INSERT INTO spend (caller, day, cost_usd) VALUES (?, ?, ?) ON CONFLICT (caller, day) "
+                             "DO UPDATE SET cost_usd = cost_usd + excluded.cost_usd", (caller, today(), cost))
+
+    def job_cost(self, job_id: str) -> float:
+        row = self._one("SELECT cost_usd FROM jobs WHERE job_id = ?", (job_id,))
+        return row["cost_usd"] if row else 0.0
+
+    def daily_cost(self, caller: str) -> float:
+        row = self._one("SELECT cost_usd FROM spend WHERE caller = ? AND day = ?", (caller, today()))
+        return row["cost_usd"] if row else 0.0
+
+    # ---- the kill switch -------------------------------------------------------------------------------------- #
+    def paused(self) -> bool:
+        row = self._one("SELECT value FROM service WHERE name = 'paused'")
+        return bool(row and row["value"] == "1")
+
+    def set_paused(self, paused: bool) -> None:
+        self._q("INSERT INTO service (name, value) VALUES ('paused', ?) ON CONFLICT (name) DO UPDATE SET "
+                "value = excluded.value", ("1" if paused else "0",))

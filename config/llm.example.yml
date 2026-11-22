@@ -1,0 +1,56 @@
+# LLM providers, the tested model catalogue and a model per analysis step.
+#
+# Copy to config/llm.yml to use it. Without config/llm.yml the client talks to
+# OpenRouter as before, configured from .env (see processor/llm_client.py).
+# With it, only models listed here can be used; anything else is refused.
+#
+# The model saved with storage/llm_settings.set_model replaces steps.default;
+# a step named below keeps its own model. set_model refuses a model not listed here.
+
+providers:
+  openrouter:
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY       # name of the env var holding the key
+    timeout: 180                          # seconds per call
+    parallel: 8                           # calls in flight at once
+    headers:                              # OpenRouter attribution; local servers get none
+      HTTP-Referer: http://localhost:3000
+      X-Title: Saudi Banking Compliance Copilot
+    request_extra:                        # merged into every request body
+      usage: {include: true}              # dollar cost in the reply
+  local:
+    base_url: http://localhost:8000/v1    # vLLM, Ollama (:11434/v1), LM Studio (:1234/v1)
+    timeout: 600                          # 8,000 tokens at 20-40 tokens/s takes 200-400 s
+    parallel: 2
+
+models:
+  # The key is the model's name in steps and set_model. `id` is what
+  # the provider is sent and must be a fixed version, never a ~latest alias.
+  deepseek-v3.2:                          # gap_analyzer and requirement_matcher ask for this id
+    provider: openrouter
+    id: deepseek/deepseek-v3.2
+    context_length: 163840
+    json_mode: true                       # ask for strict JSON replies
+    pin:                                  # sent on deterministic calls only
+      # AtlasCloud first; SiliconFlow (fp8, strict JSON, no seed) when AtlasCloud is down or rate-limited
+      # (OI-44, 2026-11-18: AtlasCloud at 73% uptime over a day). Nothing else: allow_fallbacks stays off.
+      provider: {order: [AtlasCloud, SiliconFlow], allow_fallbacks: false, quantizations: [fp8]}
+  # DeepSeek V4.1 Flash and Qwen 3.6 35B (hosted and local) were removed 2026-11-22 (OI-07): with thinking off they
+  # run, but neither meets the default-model bar on the model test set (tools/model_test_set.py in UC-2-Scratch).
+  # A thinking model on a local server needs thinking switched off: `strip_think: true`, plus on vLLM
+  # `request_extra: {chat_template_kwargs: {enable_thinking: false}}`, on Ollama `request_extra: {reasoning:
+  # {effort: none}}` (there `think: false` is ignored, and `reasoning_effort: none` puts the thinking in the reply).
+
+  mistral-small-3.2-24b:                  # the reviewer (CHG-029): another family than the extractor
+    provider: openrouter
+    id: mistralai/mistral-small-3.2-24b-instruct
+    context_length: 131072
+    json_mode: true
+
+steps:
+  default: deepseek-v3.2
+  req-review: mistral-small-3.2-24b       # the reviewer (CHG-029): always runs; keep it another family
+  # req-extract:
+  # req-classify:
+  # req-dupcheck:
+  # activity-design:

@@ -1,0 +1,77 @@
+# UC-15 classification prompt, v2 (CHG-010, 2026-11-10); paired with extract.v2. The one copy, shared with UC-108.
+# v1: UC-15's prompt before CHG-010 (in code). v2 = v1 + UC-108's tested rules from its uc15_classify.v4: a
+# condition doesn't change the actor, and the regulator's own bodies are REG; a customer's right is INFO; a
+# permission with no boundary is INFO; statements about the document are INFO; a penalty, and the right to appeal
+# it, is INFO whoever it names. Kept from UC-15: the fences, one language per batch.
+# Placeholders <<...>> are filled by processor/prompts.py in one pass; lines starting with # are not sent.
+<<STATEMENTS_BLOCK>>
+
+<task>
+<<DATA_RULE>>
+For every statement in <<STATEMENTS_TAG>>, assign exactly one requirement_type, one disposition, and a short
+title. Disposition decides whether the statement is an obligation on the bank or is retained as
+context only -- it is not a filter that removes the statement, every statement gets a row either
+way.
+</task>
+
+<requirement_types>
+<<TYPES>>
+</requirement_types>
+
+<disposition_rules>
+Each statement already carries "a" (actor, verbatim) and "n" (nature) from extraction. Assign
+exactly one disposition from those two fields:
+- OBL  -- actor is the bank (or a category of regulated entity the bank belongs to) and nature is
+          mandatory or prohibition. A real obligation.
+- COND -- actor is the bank and nature is conditional or discretionary with a compliance boundary
+          attached. An obligation only if the bank relies on the permission.
+- REG  -- actor is the regulator, a court, the Public Prosecution, a ministry, a government
+          committee, or any body OTHER than the bank. Nothing for the bank to do.
+- DEF  -- nature is definition. The statement defines a term or sets scope, no directive on the
+          reader.
+- INFO -- nature is informational. Provenance, preamble, commentary, transitional narrative.
+Verb mood does not change the actor: "the Central Bank SHALL" is REG, not OBL, even inside an
+article that is mostly about the bank's own obligations. Nor does a condition: "If a violation is
+established, the Authority may suspend ..." is REG. The regulator's own boards, committees, centers
+and staff are the regulator (REG).
+A right of a customer or consumer ("a consumer may obtain a free copy of the record") is not the
+bank's duty unless the statement says what the bank must do: INFO.
+A permission with no condition or boundary attached ("organizations may use the following criteria",
+"the recipient may share") is INFO, not COND: there is nothing to comply with. A statement about the
+document itself (governing law, courts, binding language version, disclaimer) is INFO.
+A penalty or sanction for a violation ("shall be subject to the following penalties: a warning, a
+fine ...", "the license may be revoked"), and a violator's right to appeal it, is INFO, never OBL or
+COND, whoever it names.
+Give a one-line reason (w) whenever disposition is anything OTHER than OBL, so a reviewer can see
+why a statement isn't downstream work without re-reading the source text.
+</disposition_rules>
+
+<type_disambiguation>
+"Principle" is for a broad statement of legal intent or a general standard with no specific
+behavioral instruction (e.g. "the law aims to protect depositors"). A specific "shall not do X"
+or "must do X" instruction is NEVER "Principle", even when it appears inside a penalties,
+sentencing, or general-provisions article -- classify it by what the instruction itself requires
+(most often "Policy and Procedure"). Article location does not determine type; the sentence's
+own content does.
+</type_disambiguation>
+
+<classification_rules>
+- requirement_type must be EXACTLY one value from the <requirement_types> list above.
+  Any value not in that list is invalid.
+- title is a short 3-6 word label summarizing the statement.
+- Do NOT invent statements or change their meaning. Do NOT repeat the statement text back.
+</classification_rules>
+
+<language_rules>
+The document is in <<LANGUAGE>>. ALL text you write must be in <<LANGUAGE>>. Do NOT translate.
+</language_rules>
+
+<<CLOSING_RULE>>
+
+<output_format>
+Return ONLY minified JSON on a single line: no line breaks, no indentation, no markdown,
+no code fences, no explanation.
+Fields: i = statement id (copy exactly), y = requirement_type, h = title,
+d = disposition (OBL | COND | REG | DEF | INFO), w = one-line reason (required when d is not OBL)
+Schema: {"r":[{"i":"","y":"","h":"","d":"","w":""}]}
+</output_format>

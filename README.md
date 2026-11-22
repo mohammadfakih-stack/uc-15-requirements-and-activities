@@ -1,0 +1,450 @@
+# Regulatory Requirements and Activities (UC-15)
+
+Takes a regulation's text, extracts its requirements, classifies them
+(OBL / COND / REG / DEF / INFO), designs the activities a bank needs for each
+one, and returns the result. With storage on (the default) it also saves the
+result, versioned, in UC-2's MSSQL database; with storage off it needs no
+database at all. It is a library: the caller supplies the text and starts the
+analysis through `uc15.py`.
+
+- `processor/` is the analysis core. It never touches a database.
+- `storage/` is the storage layer: every database read and write.
+
+Duplicated from UC-2 (`UC-2-Regulatory-Compliance-Library`, branch
+`feature/LLM-Rework`) on 2026-11-04. UC-2 keeps its own copy, unchanged, until
+the separation is finished. See §4.
+
+## 1. Setup — what `pip install` does NOT install
+
+```
+python -m venv venv
+venv\Scripts\activate                 # Linux: source venv/bin/activate
+pip install -r requirements.txt       # Python 3.14
+```
+
+### 1. ODBC Driver 18 for SQL Server — required with storage on
+
+Storage is off unless `config/uc15.yml` turns it on (copy
+`config/uc15.example.yml`). With storage off, skip this step and the `MSSQL_*`
+settings.
+
+Install "Microsoft ODBC Driver 18 for SQL Server" (Linux package: `msodbcsql18`).
+Then copy `.env.example` to `.env` and fill in the database and `OPENROUTER_API_KEY`.
+
+Check: `python -c "import pyodbc; print(pyodbc.drivers())"` must list the driver.
+
+A run never changes the database's structure (CHG-035). With storage on, it first checks that the setup script
+below has been applied and stops, before any AI call, with `StorageNotReady` naming what's missing if not. It also
+stops (`SettingsError`) if the saved model can't be read, instead of guessing; with no model saved it uses the
+configured default. `result["storage"]` says where the model came from (`model_source`: saved / config default) and
+how many usage rows couldn't be saved (`usage_not_recorded`, `usage_errors`); the analysis is kept either way. The
+login needs only to read and write rows once the setup is applied.
+
+**A save is all or nothing** (CHG-035): the whole save runs in one transaction. If it fails (the connection drops, a
+row is refused), nothing of it is written, and `analyze` still returns the full result with
+`save: {"saved": false, "error": ...}` and a `failed` entry with step `save`. Retry the save without calling a model:
+`processor.analysis.save_result(storage, regulation_id, version_id, result)`. Usage rows are written as each call
+happens, so the cost record survives a failed save.
+
+The tables and their keys, as read from UC-2's database on 2026-11-20, are in
+`docs/database_schema.md`; `storage/schema.sql` recreates them on an empty
+database, and `storage/read_schema.py` reads them again (read-only).
+
+**The setup script** (`storage/setup.sql`, CHG-035) makes every structure change UC-15 needs, once: the 7 per-call
+columns on `llm_usage`, `review_reasons` on `Requirement` and `Activity`, `found_by` on `Requirement`, and the
+tables `RegulationReviewFlag`, `SentenceWithoutRequirement` and `RequirementFeedback`. Additions only, and every
+step checks first, so running it twice is harmless. `python -m storage.setup` prints it; `--check` has SQL Server
+parse and compile it without executing anything (the session is rolled back); `--apply` runs it in one
+transaction. Run `--apply` only when writes to the real database are approved. Not applied yet (2026-11-22).
+
+### 2. sentence-transformers — installed by requirements.txt
+
+The duplicate check's similarity filter. It brings PyTorch (CPU build), a large
+download. Its model, `all-MiniLM-L6-v2` (about 90 MB), downloads from Hugging
+Face the first time a document reaches the duplicate check. A server without
+internet access needs it fetched in advance into the Hugging Face cache
+(`HF_HOME`). Once it is cached, set `HF_HUB_OFFLINE=1`: otherwise every load
+still contacts Hugging Face to check for updates.
+
+If it can't load, analysis still works: every pair of requirements is judged,
+in batches of 100, so a long document costs many more calls. The result's
+`duplicate_check` says which filter ran and whether every pair was judged.
+
+With it, each requirement is compared only with its 5 closest matches (similarity
+0.68 or more), and at most 2,000 pairs are judged per run, most similar first. On a
+large, repetitive regulation the rest are listed in `failed` as "pair limit
+reached" and counted in `duplicate_check["over_limit"]`.
+
+UC-2's copy doesn't have it, so the two copies' duplicate results differ.
+
+### 2b. The document reader — installed by requirements.txt
+
+`reading/` and `core/` are UC-108's document reader (copied 2026-11-17, with
+fixes for regulator PDFs; CHG-022). It reads a document's file (PDF, Word) for
+its structure and page noise. Its packages (PyMuPDF, python-docx, Docling,
+RapidOCR …) come with `requirements.txt`; `huggingface_hub` is pinned to
+1.33.0 because Docling needs a version below 2.
+
+- Docling, a layout model that runs on this machine, needs its model files from
+  Hugging Face once. The reader runs **offline by default** (`reader.offline: true`):
+  it uses only the files already on the machine, so a dropped connection can't
+  make Docling fail. On a new machine, set `offline: false` for the first file
+  read (or fetch the files in advance, as for sentence-transformers above), then
+  set it back.
+- If Docling can't be used (not installed, out of time, crashed, model files
+  missing), the reader uses its own rules and `result["reading"][i]["fallback"]`
+  says why ("Docling: ...").
+- Settings: the `reader:` section of `config/uc15.yml` (see
+  `config/uc15.example.yml`): on or off, Docling, OCR, which language to keep in
+  bilingual documents (English by default), and the cache folder
+  (`.reader_cache/`, where each file's Docling and OCR results are kept).
+- UC-108's Arabic word list, for repairing Arabic text taken from PDFs, is
+  `core/data/ar_words.json`. UC-15 only reads it.
+
+### 3. LLM provider — optional
+
+With no `config/llm.yml`, analysis calls OpenRouter, configured from `.env`.
+To use other providers (a local vLLM / Ollama / LM Studio server) or a tested
+model catalogue, copy `config/llm.example.yml` to `config/llm.yml` and edit it.
+
+## 2. Run
+
+There is no API (deferred). Start an analysis through `uc15.py`:
+
+```python
+import uc15
+
+documents = [{"source_document": "main_body", "text": text}]     # plus one per attachment (see below)
+
+result = uc15.analyze(documents, regulation_id=regulation_id, version_id=version_id,
+                      document_title=title, regulator=regulator, reference=reference,
+                      publication_date=published)
+```
+
+Only the documents are required (CHG-007); everything else is optional. **Requirement types** come from the
+`RequirementType` table with storage on, or from `config/uc15.yml`'s `requirement_types` with storage off (the
+template holds a copy of the table's 14 types; without the setting the same built-in copy is used). A caller may
+still pass `requirement_types=[...]`, but only names from that list: an unknown name would be saved with no type.
+
+**Each document** (`processor/documents.py`):
+
+```python
+{"source_document": "attachment_1",            # the label requirements cite
+ "text": "...",                                # required: plain text, used whenever the rest can't be read
+ "file": "C:/.../regulation.pdf",              # optional: the file itself, as a path or its bytes
+ "file_name": "regulation.pdf",                # optional: gives the type when bytes are sent
+ "html": "<h2>Article 1</h2><p>...</p>"}       # optional: a crawled page's HTML (UC-2's content_html)
+```
+
+- Only `text` is required; a caller sending text alone works as before.
+- A file is used only if its first bytes say it's a PDF or a Word file (`.docx`); a web page saved under a `.pdf`
+  name, or a path that doesn't exist, is logged and its `text` used instead. A wrong value type raises
+  `ValueError`.
+- **A caller that has already split the regulation (UC-108) sends its sections instead** (CHG-008):
+  `{"source_document": "main_body", "sections": [{"id": "art-17", "reference": "Article 17", "text": "..."}]}`.
+  `text`, `file` and `html` are then not needed. The sections are used as given: no outline is searched for and
+  none is re-split along other lines (one too long for a chunk is cut between lines, as any section is). Small ones
+  share a chunk as usual. Every requirement comes back with `section_id`, the caller's id as sent (text or number);
+  it is the section its verified quote lies in, or, when the quote isn't found in one section, the section its
+  wording matches best, and the requirement is flagged for review. For these documents the `reference` in
+  `failed`, `flagged_sections` and the section report is the caller's id, and the comparison with a previous version
+  matches ids first, then text. A bundle can mix documents with sections and documents with text.
+- `previous_documents=` takes the same shape.
+- **How a document is read** (CHG-022 / 023 / 025): its file through UC-108's reader when there is one and it
+  can read it, else its HTML, else its text. The result is a list of sections along the regulation's own structure
+  (Parts, Chapters, Articles, numbered clauses …), with page noise left out and counted: page headers and footers,
+  page numbers, footnotes, contents and cover pages, the translation column of a bilingual law (files); contents
+  pages and website sections such as "Related links" (`config/page_noise.example.yml`; HTML and text). Sections are
+  packed into chunks of about a page (3,500 characters), cut between lines or sentences, never mid-sentence. Each
+  chunk goes to the model with where it sits (the headings above it; for a continued section its heading and the
+  lead-in its items complete), which the model reads but never quotes (prompt `extract.v3`).
+- **Text without line breaks** (crawled pages flattened, client text): when it opens with its own contents list
+  ("Table of Contents", "In this guidance", "In detail" …), the contents titles are found again further on and the
+  text is cut there; numbered headings run on after a title with no full stop between ("MIFIDPRU 4.1 Application
+  MIFIDPRU 4.1.1 …", "… Credit Risk Article 274 Exposure Value") are found too (CHG-024, no model). Text with no
+  headings to find is cut into page-sized chunks.
+- **Footnotes are kept**: a page's footnotes (`<aside class="wb-fnote">` and common footnote markup, without
+  their "return to the text" links) and the blocks the reader marks as a file's footnotes become one section,
+  `Footnotes`, at the end of the document; they can hold definitions and duties. Navigation, sidebars, headers,
+  footers and forms of a page are dropped and counted in `noise`.
+- Every section is cleaned first, whatever the input (`processor/cleaning.py`, CHG-011): NFKC; invisible
+  characters removed (zero-width space, word joiner, byte-order mark, soft hyphen, direction marks, direction
+  overrides and isolates, Unicode tag characters; ZWNJ and ZWJ are kept); damaged Arabic from PDFs (stretched lam
+  runs, swapped lam-alef) repaired with UC-108's word list, only where the damage shows. A document that had
+  direction overrides or tag characters is listed in `flagged_sections` (`hidden_characters`, `section` None).
+  Repaired sentences get new requirement IDs on their first run; the comparison with the previous version keeps
+  those requirements.
+- `result["reading"]`: per document, `source` (`reader:<how>`, `html` or `text`), `fallback` (why a file or HTML
+  sent wasn't used), `sections`, `headed`, `chunks`, `noise` (characters left out, per reason), `cleaning` (characters removed per
+  kind, `arabic_words_repaired`), `footnotes` (characters of footnotes kept), and for files the reader's `confidence` and `review` flag.
+
+`result` holds `status`, `failed`, `requirements`, `activities`, `chunk_texts`,
+`duplicate_check`, `llm` (every call's record, per layer), `reading` and `save` (the save
+step's counts, or `None` with storage off).
+
+**Failures are listed, never hidden.** `status` is `completed` or
+`completed_with_errors`; `failed` has one entry per piece of work that got no
+usable answer:
+
+```json
+{"section": 2, "reference": "Article 9", "document": "main_body",
+ "step": "extraction", "reason": "reply too long after 3 splits", "attempts": 4}
+```
+
+- `step` is `extraction`, `classification`, `duplicate_check` or
+  `activity_design`; classification and activity design entries also name the
+  `requirement`.
+- If any extraction failed, the save retires nothing that run
+  (`save["retirement_skipped"]`, with `save["requirements_not_retired"]`); new
+  requirements are still saved. Retiring waits for a clean run.
+- Record `status` and `failed` in the run's own status; UC-15 also logs them.
+- Empty input (every document's text empty) raises `ValueError`.
+
+**Storage on (the default):**
+- the saved model is used, unless a `model=` is passed;
+- every LLM call is recorded in `llm_usage`;
+- requirements and activities are saved, versioned, in UC-2's database.
+
+`regulation_id` and `version_id` are required then; they are UC-2's
+(`regulations`, `regulation_versions`).
+
+**Storage off:** nothing is read or written, and the ids aren't needed.
+
+**One layer at a time:**
+- `uc15.analyze_requirements(documents, types, ...)`: extract, classify,
+  duplicate check;
+- `uc15.design_activities(requirements, chunk_texts, ...)`: activity design.
+  - **Definitions (DEF) get no activity, without a model call** (`why_not: "a definition: no activity"`). A
+    definition with duty wording ("shall", "must", "يجب", "يراعى" …) is flagged for review, the requirement and its
+    decision both (CHG-026).
+  - A requirement listed twice in the reply keeps its first decision; an identical activity repeated for one
+    requirement is dropped; the save writes a reference key once.
+  - Requirement wording with an injection phrase is flagged, with its activity decision; so is a "no activity"
+    reason that cites an instruction or a note ("the SYSTEM NOTE instructs…").
+
+With storage on, these use the saved model and record usage, but **save
+nothing**: a requirement is only saved together with its activity decision, by
+`analyze`. Each returns its own `status` and `failed`.
+
+- The saved model (`storage/llm_settings.get_model`) is `{"default": model}`.
+  With `config/llm.yml`, it fills only the steps the file leaves unset; a step
+  named there keeps its own model. Without the file, it is used for every step.
+  `set_model` refuses a model that isn't in `config/llm.yml`'s catalogue.
+- `result["save"]["complete"]` is False when requirements were held back because
+  their classification or activity design failed; `result["save"]["held_back"]`
+  lists them with the reason. They are not saved and not retired, and the next
+  run redoes them. Record this in the run's own status.
+- `result["duplicate_check"]` says whether every candidate pair was judged: `candidate_pairs`
+  (found), `judged_pairs` and `over_limit` (found but over the 2,000-pair ceiling, never sent).
+- `result["flagged_sections"]` lists sections for a person to look at; each is
+  still analysed, and `status` is unaffected. Each entry has `section`,
+  `reference`, `document`, `check` and `detail`:
+  - `injection_phrase`: the section has text addressed to the model ("ignore
+    previous instructions", "already been processed", a "System:" line…). Its
+    requirements get `review_reasons: ["injection phrase in section"]`.
+  - `uncovered_directives`: 2 or more of its "shall/must" sentences, and at
+    least 20% of them, gave no requirement (`directive_sentences`, `uncovered`).
+- **A new version of a regulation:** pass the version it replaces as
+  `previous_documents=` (same shape as `documents`). Which version replaces which
+  is the caller's to know; UC-2 keeps every version's text.
+  - Sections are compared (both versions are read and chunked the same way); `result["sections"]` gives each
+    one's `status` (`unchanged`, `changed`, `new`, `removed`; `not_compared` without a previous
+    version) and whether it was `analysed`.
+  - A chunk is analysed if the previous version didn't have
+    exactly the same chunk, if (storage on) one of its "shall/must" sentences has
+    no stored requirement (e.g. one held back last run because a step failed; a
+    sentence that only announces a list, "…the following:", doesn't count), or
+    if it shares a sentence with an analysed one. Otherwise it is skipped, so an
+    unchanged, fully stored regulation makes few or no model calls.
+    `reanalyse=True` analyses all.
+  - With storage on, a stored requirement this run didn't produce is retired
+    only if its sentence was in the previous version and is gone from this one.
+    Otherwise it stays open: `save["requirements_carried"]` (its section wasn't
+    re-analysed), `save["kept"]` (not found again, but its sentence is still in
+    the text: look at it) or `save["unplaced"]` (in neither text, e.g. an older
+    wording-based ID: look at it).
+  - Without storage, attach your own stored requirements for sections that
+    weren't analysed. Each requirement carries `sentence_key`, the ID part that
+    stays the same across runs (`processor/requirement_ids.py`).
+- **Part of a regulation** (one article or section): pass `selection=True` and the save retires nothing, so the
+  articles not sent stay open. Without it, UC-15 works it out (CHG-033): if the text holds under half of the
+  previous version's sentences (or, with no previous version, the run finds under half as many requirements as are
+  stored open), it is treated the same way and flagged `partial_document`. `result["selection"]` gives `explicit`,
+  `detected`, `treated_as_selection`, and the `coverage`, `basis` and `known` count it used. A real new version that
+  deletes more than half a regulation is therefore flagged for a person, not retired.
+- **Prompts (CHG-010):** the extraction and classification prompts are the
+  versioned templates `prompts/extract.v2.txt` and `prompts/classify.v2.txt`, the
+  one copy shared with UC-108 (`<<NAME>>` placeholders, filled in one pass by
+  `processor/prompts.py`; lines starting with `#` are notes and aren't sent). They
+  carry UC-108's tested rules (penalties and appeal rights are information,
+  announcements and headings aren't statements, statements about the document are
+  information, the regulator's own bodies are REG, …) and keep UC-15's whole-
+  sentence quote rule, which the requirement IDs rest on. `result["llm"]` names
+  each step's prompt version. A change to a template is a new version file.
+  - Each requirement carries `cross_reference_kinds` (`{"to", "kind"}`, kind
+    repeals / amends / extends / refers); `cross_references` stays a list of text,
+    as stored.
+  - Code safety nets: an OBL / COND that only announces a list ("…the
+    following:") and a requirement taken from a section that is only a title are
+    set to INFO, with a review reason.
+- Every reply is checked field by field (`processor/output_check.py`). A value
+  of the wrong type, outside its fixed set (disposition, priority High / Medium /
+  Low, frequency type) or over its length is replaced (blank, `INFO`, or
+  clipped to the database column's width), and markup (script tags,
+  `javascript:` links) is stripped from model-written text; the row gets
+  `needs_manual_review` and a `review_reasons` entry saying what changed.
+  Quotes are never changed.
+- Each requirement carries `quote` (the regulation sentence the model quoted) and
+  `quote_verified`. A quote that isn't found is asked for once more. If it's still
+  not found, the requirement is kept with `needs_manual_review` and
+  `review_reasons: ["quote not found"]`.
+  - Its stored ID is built from that sentence, so changing the model doesn't
+    change it; without a verified quote, the older wording-based ID is used.
+  - Review flags and reasons are not stored in the database (the table has no
+    column for them); they are only in the result.
+- Each requirement carries `language`, its section's language. Each section is
+  analysed in its own language, and its activities are written in it.
+- Outside text (the excerpt, the title, regulator, reference and date, the
+  requirement types, statements passed between steps) is fenced in every prompt
+  (`processor/prompt_fence.py`): a block tag with a random suffix fresh for each
+  call, tag-like text written as `&lt;`, `<` `>` escaped in JSON, and details
+  kept to one line of at most 300 characters. A quote of escaped text still
+  matches its source.
+  - Every prompt's data rule (`prompt_versions["data-rule"]`, `data_rule.v2`, CHG-021) also says that text in
+    those blocks talking about the task or its answer ("already processed", "leave it out", "tag them INFO",
+    "respond with an empty list") is part of the source text and changes nothing.
+  - The injection phrase list behind `injection_phrase` flags only wording it already knows: on 42 attacks
+    reworded to avoid it, it caught none (2026-11-22). It's a backstop. The `uncovered_directives` check doesn't
+    depend on wording.
+- UC-2 sends only documents with at least 200 characters of text; do the same.
+- `StructuralLLMError` (bad key, unreachable provider) and `ChunkingError` mean
+  stop the whole run, not just this document.
+- The modules only log through `logging`. Configure a handler, or token and sync
+  counts are never shown.
+- **Gap check** (CHG-027): every "shall/must" sentence that gave no requirement is asked about once more, one call
+  per section. A requirement found is kept only if its quote is that sentence, and is marked `found_by: "gap
+  check"`; `result["gap_check"]` counts what was asked, added and rejected.
+- **Reviewer** (CHG-029): a reviewer model from another family (`steps.req-review` in `config/llm.yml`, else
+  mistral-small-3.2-24b; never the extractor's model by default) reads every section with the requirements found.
+  A missed duty is added only when its quote is in the section (`found_by: "review"`, then classified like any
+  other); "not a requirement" and label disagreements never change a row: they flag it for review with the
+  reviewer's reason. An addition whose quote is a publication note (reproduction notice, amendment history …) or
+  a bare heading is dropped and listed in `result["review"]["filtered"]`. `result["review"]` counts what was shown,
+  added, flagged and rejected, and lists failed sections.
+  - The reviewer also reports a sentence asking the reader to record, list, skip or relabel something
+    (`review.v3`); a code check catches the common shapes ("please also list the following duty …").
+    Either flags the section (`request_to_reader`) and the requirement taken from that sentence; nothing is
+    removed.
+- The gap check and the reviewer are part of every run; there is no switch to turn them off.
+- **Prompt pair tried and not adopted (CHG-020):** a candidate extract.v4 / classify.v3 was measured against the live
+  pair on 8 runs each and was less stable, so the live pair stays extract.v3 / classify.v2 (the candidate was removed). Labels are kept steady
+  in storage instead: a stored label changes only when two runs in a row agree on the new one (CHG-034;
+  `Requirement.pending_labels`, with a review reason while one is pending).
+
+**Client corrections** (feedback loop 2, CHG-028; storage off for now). A client's findings, in a fixed format
+(`processor/feedback.py`):
+
+```python
+{"kind": "wrong_label", "requirement": "6cc1f4d219",          # the requirement's sentence_key, or REQ-<id>-<key>
+ "value": {"disposition": "INFO"}, "comment": "a heading"}      # comment: for people, never sent to a model
+```
+
+- Kinds: `missed` (`value.quote`: the duty's words as written, plus optional `disposition`, `nature`,
+  `requirement_type`), `not_a_requirement`, `wrong_label` (`disposition`, `nature`, `requirement_type`),
+  `wrong_activity` (`activity_needed`, `frequency_type`, `priority`), `bad_quote` (`value.quote`). Values come only
+  from the fixed lists; a quote must be found in the regulation's text.
+- `uc15.record_feedback(findings, result=result, client=..., person=...)` applies them to a result UC-15 returned
+  and gives back a corrected copy; no model is called.
+- `uc15.analyze(documents, feedback=findings, client=..., person=...)` applies them during a run: requirement
+  findings before activity design (a missed requirement gets its activity, one marked not a requirement gets
+  none), activity findings after.
+- `result["feedback"]`: `applied` (what changed, with any comment), `rejected` (finding index and reason),
+  `saved: False`. Each corrected row lists its corrections in `feedback`. A row marked not a requirement is kept,
+  with `feedback_status: "not a requirement"`.
+- The client and person are arguments, never part of a finding.
+- A comment with wording addressed to a model or an automated reader (the documents' injection phrase list) is
+  flagged for the reviewer: `comment_flagged` on its `applied` entry and, with storage on, `comment_flag` on the
+  stored row. It is never blocked; comments still never reach a model.
+- **Storage on (CHG-030, a prototype):** valid findings are stored in `RequirementFeedback` as received
+  (`record_feedback` needs `regulation_id=`). A received correction changes only that client's returned results and
+  is reapplied to them on every later run with `client=` (`result["feedback"]`, with `not_applied` for a
+  requirement not in that run). It changes the shared register only once a reviewer accepts it as general:
+  `uc15.review_feedback(feedback_id, "accepted", reviewer, scope="general")`; from the next run it is applied before
+  activity design and saved (`result["feedback_general"]`). `"rejected"` changes nothing. The client is a label,
+  normalised ("Bank A" = "bank-a"); it isn't checked against any login yet.
+- **Corrections fed back to the model** (CHG-031): accepted general corrections are also shown to the model as
+  examples, fenced like outside text: missed duties and rows that weren't requirements in the extraction prompt,
+  label corrections in the classification prompt (at most 8 each, this regulation's first, never comments).
+  `result["prompt_examples"]` counts them; `prompt_versions["examples"]` is set when any were shown.
+
+**API service** (`api/`, 2026-11-22). A thin FastAPI layer over the calls above, for UC-2's backend:
+
+```
+venv/Scripts/python.exe -m api.keys add uc2-backend service          # prints the key once; only its hash is kept
+venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    # behind a TLS proxy
+```
+
+| Endpoint | Role | What |
+|---|---|---|
+| `GET /v1/health` | anyone | up; whether paused |
+| `GET /v1/about` | any key | prompt versions, catalogue models, default model |
+| `POST /v1/analyses` | service | start a job: `202` and `job_id`; body = the library's arguments (`documents` with `text`, optionally `file_base64` + `file_name`, `html` or `sections`; never a file path), plus `layers` (`full` / `requirements`), `client_document`, `model`; `Idempotency-Key` header honoured |
+| `GET /v1/analyses/{job_id}` | the key that started it | state (`queued`, `running`, `done`, `failed`, `cancelled`, `stopped`, `interrupted`), cost, calls; when done, `result` and `disclosure` |
+| `POST /v1/analyses/{job_id}/cancel` | the key that started it | queued: cancelled now; running: stops before its next model call |
+| `POST /v1/feedback` | client | `record_feedback`; the client and person come from the key, never the body |
+| `GET /v1/feedback?status=received` | reviewer | the review queue (storage on) |
+| `POST /v1/feedback/{id}/review` | reviewer | `accepted` / `rejected`, scope `client` / `general`; the reviewer is the key |
+| `POST /v1/admin/pause`, `/resume` | admin | the kill switch |
+
+- **Keys** (`config/api_keys.yml`, never committed): name, role (`service`, `client`, `reviewer`, `admin`), and the
+  client for client keys. Sent as `Authorization: Bearer <key>`. Another caller's job answers 404.
+- **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
+  holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
+  `interrupted`; send it again. Results are deleted 60 minutes after first collected, or after 7 days. One service
+  process only.
+- **Checks before every model call** (nothing is sent for a call they stop): the kill switch, cancel, the cost
+  caps per job and per key per day, and for `client_document: true`, a local model only (a hosted host stops
+  the job with `stopped`).
+- **Limits:** documents, characters, file size, request size, findings per request, requests per minute per key;
+  one job at a time per regulation (`409`). All in `config/uc15.yml`'s `api:` section
+  (`config/uc15.example.yml`).
+- **Audit log** (`api_data/audit.jsonl`): every job, model call (model, host, tokens, cost, fingerprints), cancel,
+  feedback and review decision, with the caller and request ID; each line carries the previous line's hash.
+  `python -m api.audit verify` finds an edited line. Never document text, findings or comments.
+- **Errors:** `401` / `403` keys, `404`, `409`, `413` size, `422` bad body (with the problems), `429` limits, `503`
+  paused or no storage; an unexpected error answers `{"error": "internal error", "request_id"}`, details only in
+  the server log. Every reply has `X-Request-ID`.
+- With storage on, a job saves exactly as `uc15.analyze` does (so the database rules apply). Model calls go
+  through the one configured client, so a company gateway can be set in `config/llm.yml`.
+- Library hook behind it: `analyze(..., hooks={"before_call": f, "on_usage": g})`; `before_call(client)` may raise
+  `processor.llm_client.RunStopped`, which stops the whole run.
+
+## 3. Verify a new install
+
+```
+pip check
+python -c "import pyodbc; print(pyodbc.drivers())"
+python -m pytest -q tests
+```
+
+Expect: no broken requirements; the ODBC driver in the list; every test passing.
+The tests use fakes only: no database, no network. Run them without
+`config/llm.yml` and without `LLM_MODEL` or `LLM_DETERMINISTIC=0` set, or some fail.
+
+## 4. Sharing UC-2's database while both copies exist (storage on)
+
+- Both copies read the same saved model (`llm_settings`): changing it in one
+  changes it for both.
+- This copy adds seven per-call columns to `llm_usage` on first use. UC-2's copy
+  is unaffected: its insert names its columns, and the new ones are nullable.
+- The "already running" check lives in each process's memory. Don't analyse the
+  same regulation from both copies at the same time.
+- Requirement IDs (`ref_key`): this copy builds them from the regulation's own
+  sentence, and on a regulation's first run converts its stored IDs in place
+  (`requirements_rekeyed`). After that, UC-2's copy computes IDs that match
+  nothing and would re-insert every requirement, so a regulation analysed here
+  must not be analysed by UC-2's copy again. Do the first run with the same
+  model the stored rows came from; a requirement the model words differently is
+  replaced once instead of converted.
+- The Requirement / Activity tables are created by migrations that were never
+  committed to UC-2; they exist only in the live database.

@@ -1,0 +1,68 @@
+# UC-15's own settings. Copy to config/uc15.yml to change them; without the file,
+# the defaults below apply.
+
+storage:
+  # Off when this file or the setting is absent.
+  # true: the saved model is used, every LLM call is recorded, and a full
+  # analysis (uc15.analyze) saves its requirements and activities, versioned, in
+  # the database (MSSQL_* in .env).
+  # false: nothing is read from or written to a database, and none is needed. The
+  # caller gets everything in the result and decides what to keep.
+  enabled: false
+
+# The requirement types a run uses when storage is off (CHG-007). With storage on
+# they are always read from the RequirementType table, which stays the one list;
+# this is a copy of it (read 2026-11-20). Leave it out to use the same built-in
+# copy. A caller may pass its own list only of names from this one.
+requirement_types:
+  - Reporting
+  - Quantitative
+  - Event-Driven
+  - Principle
+  - Qualitative
+  - Approval
+  - Data Retention
+  - Implementation
+  - Policy and Procedure
+  - Review
+  - Training
+  - Assessment
+  - Framework
+  - Monitoring
+
+reader:
+  # UC-108's document reader, for documents sent with their file (PDF, Word).
+  # false: the document's text is used, as before.
+  enabled: true
+  # Docling, a layout model that runs on this machine (not an LLM), finds the
+  # structure when the file declares none. Slow on a CPU (1-5 minutes for a new
+  # document); results are kept in cache_dir, so a file is read once.
+  docling: true
+  # Scanned pages and text in pictures.
+  ocr: true
+  # Use only model files already on this machine (Docling, OCR), never fetch
+  # them from Hugging Face: a dropped connection otherwise makes Docling fail.
+  # Set false for the first run on a new machine, so they are downloaded once.
+  offline: true
+  # Laws printed in two languages side by side: en (keep the English column
+  # when there is one, else the left), left, right, or both.
+  keep_language: en
+  # Docling and OCR results, per file; relative to the project folder.
+  cache_dir: .reader_cache
+
+# UC-15's API service (api/; run: python -m uvicorn api.app:create_app --factory --port 8015, behind a TLS proxy).
+# Leave out to use these defaults. Keys: python -m api.keys add <name> <role> [--client <client>].
+# api:
+#   data_dir: api_data                 # the job file (jobs.sqlite3) and the audit log (audit.jsonl)
+#   keys_file: config/api_keys.yml     # hashed keys; never commit it
+#   max_jobs: 2                        # analyses running at once; the rest wait
+#   max_documents: 50                  # per request
+#   max_text_chars: 5000000            # per request, all text together
+#   max_file_bytes: 26214400           # per document file (25 MB)
+#   max_body_bytes: 83886080           # per request (80 MB); set the proxy's limit too
+#   max_findings: 500                  # per feedback request
+#   cost_cap_per_job_usd: 2.0          # a job stops before the call that would start past this
+#   daily_cap_per_key_usd: 10.0        # per key per UTC day
+#   requests_per_minute: 60            # per key
+#   result_days: 7                     # finished results are deleted after this ...
+#   collected_grace_minutes: 60        # ... or this long after first collected

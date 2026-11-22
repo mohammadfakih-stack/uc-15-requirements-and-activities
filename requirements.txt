@@ -1,0 +1,151 @@
+# Runtime dependencies for UC-15's requirement and activity analysis.
+#
+# GENERATED 2026-11-04 from the environment the analysis was actually run and
+# tested in (Python 3.14.5, UC-2's venv): every third-party module the code
+# imports, plus its transitive dependencies, pinned to the versions that ran.
+# These are the INSTALLED versions; UC-2's requirements.txt pins differ for
+# python-dotenv, lingua-language-detector, certifi and charset-normalizer.
+#
+# NOT installable from pip, and needed at runtime:
+#   * Microsoft ODBC Driver 18 for SQL Server
+#
+# sentence-transformers and its dependencies (torch, transformers, ...) added
+# 2026-11-05 for the duplicate check's similarity filter (CHG-018; README §1.2).
+# torch resolves to the CPU build. Unlike UC-2's copy, which doesn't have it.
+#
+# Tests: pytest (pinned at the end)
+annotated-doc==0.0.5
+anyio==4.16.0
+certifi==2026.7.22
+charset-normalizer==3.4.9
+click==8.5.0
+cloudpickle==3.1.2
+colorama==0.4.6 ; platform_system == "Windows"
+filelock==4.2.9
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore2==2.16.0
+httpx2==2.16.0
+huggingface_hub==1.33.0   # 2.4.0 until 2026-11-17: Docling needs <2; transformers and sentence-transformers accept >=1.31
+idna==3.18
+Jinja2==3.1.6
+joblib==1.6.0
+lingua-language-detector==2.2.0
+markdown-it-py==4.2.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+narwhals==2.28.0
+networkx==3.7
+numpy==2.5.4
+packaging==26.3
+Pygments==2.21.0
+pyodbc==5.3.0
+python-dotenv==1.2.1
+PyYAML==6.0.3
+regex==2026.9.29
+requests==2.34.2
+rich==15.0.0
+safetensors==0.8.0
+scikit-learn==1.9.1
+scipy==1.18.1
+sentence-transformers==6.2.0
+setuptools==84.2.1
+shellingham==1.5.4
+sympy==1.14.0
+threadpoolctl==3.8.0
+tokenizers==0.23.3
+torch==2.15.0
+tqdm==4.70.1
+transformers==5.22.1
+truststore==0.10.4
+typer==0.27.3
+typing_extensions==4.16.0
+urllib3==2.7.0
+
+# Added 2026-11-17 for UC-108's document reader (reading/, core/; CHG-022): pymupdf, python-docx,
+# lxml, py3langid, python-bidi, rapidocr, onnxruntime, docling and their dependencies, as installed and tested.
+Faker==40.54.0
+accelerate==1.16.0
+annotated-types==0.8.0
+attrs==26.1.0
+beautifulsoup4==4.15.0
+colorlog==6.12.0
+defusedxml==0.7.1
+dill==0.4.1
+doclang==0.9.0
+docling-core==2.107.1
+docling-ibm-models==4.0.4
+docling-parse==7.26.0
+docling-slim==2.150.1
+docling==2.150.1
+et_xmlfile==2.0.0
+filetype==1.2.0
+flatbuffers==25.12.19
+httpcore==1.0.9
+httpx==0.28.1
+jsonref==1.1.0
+jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
+langcodes==3.5.1
+latex2mathml==3.81.1
+lxml==6.1.3
+mail-parser==4.11.0
+marko==2.2.5
+mpire==2.10.2
+multiprocess==0.70.19
+olefile==0.47
+omegaconf==2.4.0
+onnxruntime==1.32.0
+opencv-python-headless==5.0.0.93
+openpyxl==3.1.5
+pandas==3.1.1
+pillow==13.0.0
+polyfactory==3.5.0
+protobuf==7.36.2
+psutil==7.2.2
+py3langid==0.4.0
+pyclipper==1.4.0
+pydantic-settings==2.15.0
+pydantic==2.14.3
+pydantic_core==2.50.4
+pylatexenc==2.11
+pymupdf4llm==2.1
+pymupdf==2.1
+pymupdf_layout==2.1
+pypdfium2==5.15.2
+python-bidi==0.6.12
+python-dateutil==4.0.0
+python-docx==1.2.0
+python-oxmsg==0.0.2
+python-pptx==1.0.2
+pywin32==312 ; platform_system == "Windows"
+rapidocr==3.10.0
+referencing==0.37.0
+rpds-py==2026.9.1
+rtree==1.4.1
+semchunk==3.2.5
+shapely==2.2.0
+six==1.17.0
+soupsieve==4.1.1
+tabulate==0.10.0
+torchvision==0.29.2
+tree-sitter-c==0.24.2
+tree-sitter-javascript==0.25.0
+tree-sitter-python==0.25.0
+tree-sitter-typescript==0.23.2
+tree-sitter==0.26.1
+typing-inspection==0.4.5
+tzdata==2026.6
+websockets==17.4
+xlsxwriter==3.3.1
+
+# UC-15's API service (api/, 2026-11-22): the versions UC-2's environment runs. httpx (above) is also what
+# FastAPI's test client uses.
+fastapi==0.117.1
+starlette==0.48.0
+uvicorn==0.40.0
+
+# Tests
+pytest==9.1.1

@@ -1,0 +1,378 @@
+"""UC-15's API service (docs/FASTAPI_PROPOSAL.md in UC-2-Scratch). A thin layer over uc15.py:
+
+    GET  /v1/health                     anyone      up, and whether the kill switch is on
+    GET  /v1/about                      any key     prompt versions, catalogue models, the default model
+    POST /v1/analyses                   service     start a job (202 + job_id); Idempotency-Key honoured
+    GET  /v1/analyses/{job_id}          its caller  state, cost, and the result with its AI disclosure when done
+    POST /v1/analyses/{job_id}/cancel   its caller  queued: cancelled now; running: stops before its next call
+    POST /v1/feedback                   client      a client's corrections; the client comes from the key
+    GET  /v1/feedback                   reviewer    the review queue (storage on)
+    POST /v1/feedback/{id}/review       reviewer    accept / reject, scope client / general; the reviewer is the key
+    POST /v1/admin/pause | /resume      admin       the kill switch, no redeploy
+
+Run: venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015 (behind a TLS proxy)."""
+import base64
+import contextlib
+import binascii
+import collections
+import hashlib
+import json
+import logging
+import secrets
+import threading
+import time
+from typing import Any, Dict, List, Literal, Optional, Union
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+import uc15
+from api import settings as api_settings
+from api.audit import AuditLog
+from api.jobs import JobStore
+from api.keys import Caller, KeyRing
+from api.runner import Runner
+
+log = logging.getLogger("uc15.api")
+
+
+# ------------------------------------------------------------------------------------------------ request bodies --
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")       # unknown fields refused: e.g. a file path, or a client name
+
+
+class Section(_Strict):
+    id: Optional[Union[str, int]] = None
+    reference: str = ""
+    text: str
+
+
+class Document(_Strict):
+    source_document: str = Field(min_length=1, max_length=200)
+    text: str = ""
+    file_base64: Optional[str] = Field(None, description="the PDF or Word file, base64; never a path")
+    file_name: Optional[str] = Field(None, max_length=255)
+    html: Optional[str] = None
+    sections: Optional[List[Section]] = None
+
+    @model_validator(mode="after")
+    def _has_text(self):
+        if not self.text.strip() and not self.sections:
+            raise ValueError("a document needs text (or sections)")
+        return self
+
+
+class AnalysisRequest(_Strict):
+    documents: List[Document] = Field(min_length=1)
+    previous_documents: Optional[List[Document]] = None
+    document_title: str = Field("", max_length=500)
+    regulator: str = Field("", max_length=300)
+    reference: str = Field("", max_length=300)
+    publication_date: str = Field("", max_length=50)
+    requirement_types: Optional[List[str]] = None
+    regulation_id: Optional[int] = None
+    version_id: Optional[int] = None
+    selection: bool = False
+    reanalyse: bool = False
+    layers: Literal["full", "requirements"] = "full"
+    client_document: bool = Field(False, description="a client's own document: local models only")
+    model: Optional[str] = Field(None, max_length=200, description="a catalogue name; default: the configured one")
+
+
+class FeedbackRequest(_Strict):
+    findings: List[Dict[str, Any]] = Field(min_length=1)
+    result: Dict[str, Any]
+    regulation_id: Optional[int] = None
+
+
+class ReviewRequest(_Strict):
+    decision: Literal["accepted", "rejected"]
+    scope: Literal["client", "general"] = "client"
+
+
+# ------------------------------------------------------------------------------------------------------- helpers --
+def _fingerprint(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def _library_documents(docs: List[Document], s: dict) -> List[dict]:
+    """The request's documents in the library's shape (processor/documents.py); files decoded and size-checked."""
+    out = []
+    for d in docs:
+        if d.sections:
+            out.append({"source_document": d.source_document,
+                        "sections": [x.model_dump(exclude_none=True) for x in d.sections]})
+            continue
+        doc = {"source_document": d.source_document, "text": d.text}
+        if d.html:
+            doc["html"] = d.html
+        if d.file_base64:
+            try:
+                data = base64.b64decode(d.file_base64, validate=True)
+            except (binascii.Error, ValueError):
+                raise HTTPException(400, f"{d.source_document}: file_base64 is not valid base64")
+            if len(data) > s["max_file_bytes"]:
+                raise HTTPException(413, f"{d.source_document}: file over {s['max_file_bytes']} bytes")
+            doc["file"] = data
+            if d.file_name:
+                doc["file_name"] = d.file_name
+        out.append(doc)
+    return out
+
+
+def _text_size(docs: List[Document]) -> int:
+    return sum(len(d.text) + len(d.html or "") + sum(len(x.text) for x in d.sections or []) for d in docs)
+
+
+def _disclosure(result: dict) -> dict:
+    """Every result says it was produced by AI, with which models and prompts, and what a person should check."""
+    llm = result.get("llm") or {"requirements": result}
+    models = sorted({m for layer in llm.values() for m in (layer.get("models") or {}).values()
+                     if isinstance(m, str)})
+    versions = {k: v for layer in llm.values() for k, v in (layer.get("prompt_versions") or {}).items()}
+    return {"ai_generated": True,
+            "notice": "Produced by AI models. A person should review it before relying on it.",
+            "models": models, "prompt_versions": versions,
+            "for_review": {"requirements_flagged": sum(1 for r in result.get("requirements") or []
+                                                       if r.get("needs_manual_review")),
+                           "sections_flagged": len(result.get("flagged_sections") or []),
+                           "failed_steps": len(result.get("failed") or [])}}
+
+
+class _RateLimit:
+    def __init__(self, per_minute: int):
+        self.per_minute, self.seen, self.lock = per_minute, collections.defaultdict(collections.deque), threading.Lock()
+
+    def allow(self, name: str) -> bool:
+        cutoff = time.monotonic() - 60
+        with self.lock:
+            q = self.seen[name]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= self.per_minute:
+                return False
+            q.append(time.monotonic())
+            return True
+
+
+# ----------------------------------------------------------------------------------------------------------- app --
+def create_app(overrides: Optional[dict] = None) -> FastAPI:
+    s = api_settings.load(overrides)
+    store = JobStore(s["data_dir"])
+    audit = AuditLog(f"{s['data_dir']}/audit.jsonl")
+    keys = KeyRing(s["keys_file"])
+    runner = Runner(store, audit, s)
+    limiter = _RateLimit(int(s["requests_per_minute"]))
+    interrupted = store.interrupt_unfinished()
+    store.purge(s["result_days"], s["collected_grace_minutes"])
+    audit.write("service_started", interrupted_jobs=interrupted)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        yield
+        runner.shutdown()
+
+    app = FastAPI(title="UC-15 Regulatory Requirements and Activities", version="1", lifespan=lifespan,
+                  docs_url="/v1/docs", openapi_url="/v1/openapi.json", redoc_url=None)
+    app.state.store, app.state.audit, app.state.runner, app.state.settings = store, audit, runner, s
+
+    @app.middleware("http")
+    async def request_id_and_size(request: Request, call_next):
+        request.state.request_id = secrets.token_hex(6)
+        length = request.headers.get("content-length")
+        if request.method in ("POST", "PUT", "PATCH") and not (length and length.isdigit()):
+            return JSONResponse({"error": "Content-Length is required", "request_id": request.state.request_id},
+                                status_code=411)
+        if length and length.isdigit() and int(length) > s["max_body_bytes"]:
+            return JSONResponse({"error": f"request over {s['max_body_bytes']} bytes",
+                                 "request_id": request.state.request_id}, status_code=413)
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException):
+        return JSONResponse({"error": exc.detail, "request_id": getattr(request.state, "request_id", None)},
+                            status_code=exc.status_code, headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_body(request: Request, exc: RequestValidationError):
+        problems = [{"where": ".".join(str(p) for p in e.get("loc", ())), "problem": e.get("msg")}
+                    for e in exc.errors()][:20]
+        return JSONResponse({"error": "invalid request", "problems": problems,
+                             "request_id": getattr(request.state, "request_id", None)}, status_code=422)
+
+    @app.exception_handler(Exception)
+    async def unexpected(request: Request, exc: Exception):
+        rid = getattr(request.state, "request_id", None)
+        log.exception("[request=%s] unexpected error", rid)
+        return JSONResponse({"error": "internal error", "request_id": rid}, status_code=500)
+
+    def caller(request: Request, authorization: Optional[str] = Header(None)) -> Caller:
+        key = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None
+        who = keys.lookup(key)
+        if who is None:
+            audit.write("refused", reason="missing or unknown key", path=request.url.path,
+                        request_id=request.state.request_id)
+            raise HTTPException(401, "a valid API key is required (Authorization: Bearer <key>)",
+                                headers={"WWW-Authenticate": "Bearer"})
+        if not limiter.allow(who.name):
+            raise HTTPException(429, f"over {s['requests_per_minute']} requests a minute for this key")
+        request.state.caller = who
+        return who
+
+    def role(*allowed: str):
+        def check(who: Caller = Depends(caller)) -> Caller:
+            if who.role not in allowed:
+                raise HTTPException(403, f"this key's role ({who.role}) can't do this")
+            return who
+        return check
+
+    def purge() -> None:
+        """Deletes stored results past their time (they hold document text); run on each job request."""
+        store.purge(s["result_days"], s["collected_grace_minutes"])
+
+    def own_job(job_id: str, who: Caller) -> dict:
+        job = store.get(job_id)
+        if job is None or job["caller"] != who.name:          # another caller's job looks like no job
+            raise HTTPException(404, "no such job")
+        return job
+
+    # ---------------------------------------------------------------------------------------------------------- #
+    @app.get("/v1/health")
+    def health():
+        return {"status": "ok", "paused": store.paused()}
+
+    @app.get("/v1/about")
+    def about(who: Caller = Depends(caller)):
+        from processor import llm_config, prompts
+        cfg = llm_config.get_config()
+        versions = {k: getattr(prompts, k) for k in ("EXTRACT", "CLASSIFY", "QUOTE", "DUPLICATE_CHECK",
+                                                      "ACTIVITY", "GAP_CHECK", "EXAMPLES", "REVIEW", "DATA_RULE")}
+        return {"service": "uc15", "api_version": "1", "prompt_versions": versions,
+                "models": sorted(cfg.models), "default_model": cfg.default, "storage": uc15.storage_enabled()}
+
+    @app.post("/v1/analyses", status_code=202)
+    def start_analysis(body: AnalysisRequest, request: Request, who: Caller = Depends(role("service")),
+                       idempotency_key: Optional[str] = Header(None, max_length=200)):
+        purge()
+        if store.paused():
+            raise HTTPException(503, "the service is paused")
+        docs = body.documents + (body.previous_documents or [])
+        if len(docs) > s["max_documents"]:
+            raise HTTPException(413, f"over {s['max_documents']} documents")
+        if _text_size(docs) > s["max_text_chars"]:
+            raise HTTPException(413, f"over {s['max_text_chars']} characters of text")
+        if store.daily_cost(who.name) >= s["daily_cap_per_key_usd"]:
+            raise HTTPException(429, "this key's daily cost cap is reached")
+        documents = _library_documents(body.documents, s)
+        previous = _library_documents(body.previous_documents, s) if body.previous_documents is not None else None
+        fingerprint = _fingerprint(body.model_dump())
+        if body.regulation_id is not None and not idempotency_key:
+            running = store.active_for_regulation(body.regulation_id)
+            if running:
+                raise HTTPException(409, f"regulation {body.regulation_id} is already being analysed "
+                                         f"(job {running})")
+        job, created = store.create(who.name, body.layers, fingerprint, idempotency_key, body.regulation_id,
+                                    request.state.request_id)
+        if not created:
+            if job["input_sha256"] != fingerprint:
+                raise HTTPException(422, "this Idempotency-Key was used with a different request")
+            return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}", "repeated": True}
+        meta = {k: getattr(body, k) for k in ("document_title", "regulator", "reference", "publication_date")}
+        common = dict(requirement_types=body.requirement_types, regulation_id=body.regulation_id,
+                      version_id=body.version_id, previous_documents=previous, reanalyse=body.reanalyse,
+                      **({"model": body.model} if body.model else {}), **meta)
+
+        def work(hooks: dict) -> dict:
+            if body.layers == "requirements":
+                return uc15.analyze_requirements(documents, hooks=hooks, **common)
+            return uc15.analyze(documents, selection=body.selection, hooks=hooks, **common)
+
+        audit.write("job_submitted", job_id=job["job_id"], caller=who.name, request_id=request.state.request_id,
+                    kind=body.layers, input_sha256=fingerprint, regulation_id=body.regulation_id,
+                    version_id=body.version_id, documents=len(body.documents), client_document=body.client_document,
+                    model=body.model)
+        runner.submit(job["job_id"], who, request.state.request_id, work, body.regulation_id, body.client_document)
+        return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}"}
+
+    @app.get("/v1/analyses/{job_id}")
+    def get_analysis(job_id: str, who: Caller = Depends(role("service"))):
+        purge()
+        job = own_job(job_id, who)
+        out = store.public(job)
+        if job["state"] == "done":
+            result = store.result(job_id)
+            if result is None:
+                out["result"] = None
+                out["note"] = "the result has been deleted (collected, or past its retention); run the job again"
+            else:
+                out["result"], out["disclosure"] = result, _disclosure(result)
+                store.mark_collected(job_id)
+        return out
+
+    @app.post("/v1/analyses/{job_id}/cancel")
+    def cancel_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
+        job = own_job(job_id, who)
+        if job["state"] not in ("queued", "running"):
+            return store.public(job)
+        state = store.request_cancel(job_id)
+        audit.write("job_cancel_requested", job_id=job_id, caller=who.name, request_id=request.state.request_id,
+                    state=state)
+        return store.public(store.get(job_id))
+
+    # ---------------------------------------------------------------------------------------------------------- #
+    @app.post("/v1/feedback")
+    def record_feedback(body: FeedbackRequest, request: Request, who: Caller = Depends(role("client"))):
+        from processor.feedback import FeedbackError
+        if len(body.findings) > s["max_findings"]:
+            raise HTTPException(413, f"over {s['max_findings']} findings")
+        try:
+            out = uc15.record_feedback(body.findings, result=body.result, client=who.client, person=who.name,
+                                       regulation_id=body.regulation_id)
+        except (FeedbackError, ValueError) as e:
+            raise HTTPException(400, str(e)[:300])
+        block = out.get("feedback") or {}
+        audit.write("feedback_recorded", caller=who.name, client=who.client, request_id=request.state.request_id,
+                    regulation_id=body.regulation_id, applied=len(block.get("applied") or []),
+                    rejected=len(block.get("rejected") or []), stored_ids=block.get("stored_ids"),
+                    comments_flagged=sum(1 for a in block.get("applied") or [] if a.get("comment_flagged")))
+        return out
+
+    def _storage():
+        storage = uc15.open_storage()
+        if storage is None:
+            raise HTTPException(503, "the review queue needs storage on (corrections are only stored then)")
+        storage.ready()
+        return storage
+
+    @app.get("/v1/feedback")
+    def feedback_queue(status: Literal["received", "accepted", "rejected"] = "received",
+                       regulation_id: Optional[int] = None, who: Caller = Depends(role("reviewer"))):
+        return {"status": status, "feedback": _storage().feedback_queue(status, regulation_id)}
+
+    @app.post("/v1/feedback/{feedback_id}/review")
+    def review(feedback_id: int, body: ReviewRequest, request: Request, who: Caller = Depends(role("reviewer"))):
+        found = _storage().review_feedback(feedback_id, body.decision, who.name, scope=body.scope)
+        if not found:
+            raise HTTPException(404, "no such correction")
+        audit.write("feedback_reviewed", caller=who.name, request_id=request.state.request_id,
+                    feedback_id=feedback_id, decision=body.decision, scope=body.scope)
+        return {"feedback_id": feedback_id, "decision": body.decision, "scope": body.scope, "reviewer": who.name}
+
+    # ---------------------------------------------------------------------------------------------------------- #
+    @app.post("/v1/admin/pause")
+    def pause(request: Request, who: Caller = Depends(role("admin"))):
+        store.set_paused(True)
+        audit.write("paused", caller=who.name, request_id=request.state.request_id)
+        return {"paused": True}
+
+    @app.post("/v1/admin/resume")
+    def resume(request: Request, who: Caller = Depends(role("admin"))):
+        store.set_paused(False)
+        audit.write("resumed", caller=who.name, request_id=request.state.request_id)
+        return {"paused": False}
+
+    return app

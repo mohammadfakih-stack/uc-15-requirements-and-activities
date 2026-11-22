@@ -1,0 +1,153 @@
+# UC-15 extraction prompt, v3 (CHG-023, 2026-11-17); paired with classify.v2. The one copy, shared with UC-108.
+# v3 = v2 + a location block: the headings above the excerpt, and for an excerpt that continues a section, that
+# section's heading and the lead-in its items complete (processor/chunker.py). The model reads it but never extracts
+# from it or quotes it, so requirement IDs (built from the excerpt's own sentences) don't depend on it. With no
+# location (the excerpt starts at the top of the document), <<LOCATION_BLOCK>> and <<LOCATION_NOTE>> are empty and
+# the prompt is v2's. v2's header (its history) follows.
+# UC-15 extraction prompt, v2 (CHG-010, 2026-11-10); paired with classify.v2. The one copy, shared with UC-108.
+# v1: UC-15's prompt before CHG-010 (in code). v2 = v1 + UC-108's tested rules from its uc15_extract.v7: a named
+# actor, only under an instruction; penalties are information; a line announcing a list is not a statement;
+# statements about the document are information; no headings; list items carry their lead-in; a kind on each
+# cross-reference. Kept from UC-15: the quote rule (whole sentence: the requirement IDs rest on it), the fences.
+# The announcement rule says "excerpt" where UC-108's says "article": UC-15 reads several articles at once.
+# Placeholders <<...>> are filled by processor/prompts.py in one pass; lines starting with # are not sent.
+<<LOCATION_BLOCK>><<DOCUMENT_BLOCK>>
+
+<<DETAILS_BLOCK>>
+
+<context>
+<<DATA_RULE>>
+The excerpt is in <<DOCUMENT_TAG>> and the regulation's details are in <<DETAILS_TAG>>.
+This is one excerpt of a larger document -- extract only what is in THIS excerpt.<<LOCATION_NOTE>><<NOTES>>
+</context>
+
+<task>
+Extract every directive statement from the excerpt above -- every sentence that requires,
+prohibits, permits-on-condition, defines a term, or is preamble/provenance about the document
+itself. Record WHO the statement is addressed to. Do NOT decide whether it applies to the bank,
+and do NOT decide whether the actor is the bank or someone else for the purpose of dropping it --
+record the actor and let a later step decide what to do with it.
+</task>
+
+<extraction_rules>
+- Extract statements that use directive language: must, shall, shall not, required to, obligated
+  to, prohibited from, may (only when a condition, threshold or disclosure is attached).
+- Record the actor EXACTLY as the text names it -- "the bank", "licensed financial institutions",
+  "the Central Bank", "the Public Prosecution", "the Board of Directors". Do NOT drop a statement
+  because the actor is a regulator, court or authority rather than the bank -- extract it with its
+  actor recorded; a later step decides what to do with it.
+- Every statement names who must act, so it can be checked on its own. When the text names nobody
+  ("cybersecurity requirements for critical systems must include at least the following: Encrypting
+  all data-at-rest"), write the statement with the entity the document regulates as its actor ("The
+  organization must encrypt all critical systems' data-at-rest") and record that entity as the
+  actor -- never a bare item ("Encrypting all data-at-rest") or an unresolved "such information".
+  Do this ONLY when an instruction introduces the item ("must include", "shall ensure"). A list of
+  things with no instruction -- components, examples, categories ("Connecting devices, such as:
+  Router, Switches, Gateways") -- is not a statement: never add "must" to it.
+- ALSO extract each distinct row of a table or enumerated list, ONLY when the sentence introducing
+  it puts a "must/shall"-style instruction ON THE READER to correctly identify, select, or apply one
+  of the rows -- e.g. "the KSA-FI MUST report an accurate TIN Code for each account (detailed
+  below)", followed by a table of codes. There, each row is its own testable rule, because the
+  reader has to get the selection right. Extract EVERY row of such a table consistently -- never
+  extract some rows and silently skip sibling rows in the same list.
+- Do NOT do this for a list that merely DEFINES or enumerates the scope of a term -- "X [is/are]/
+  means/refers to/includes the following: [list]" with no instruction attached to the reader at all.
+  That is scope-setting, not an obligation, regardless of how many items it names. Extract it as ONE
+  statement describing what the term covers, with nature "definition" (see below), never one
+  statement per list item. Contrast directly: "the financial activities referred to in Article
+  1(14) of the Law are: (1) accepting deposits, (2) lending, (3) ..." defines a term used elsewhere
+  in the law -- ONE statement, never twelve. "The KSA-FI must report the accurate code: 111=X,
+  222=Y, ..." instructs the reader to pick correctly -- one statement PER code. The difference is
+  whether the intro sentence contains an actual directive verb aimed at the reader (report, select,
+  apply, identify, comply with the correct one of the following), not merely whether a list follows.
+- ALSO extract a conditional permission or exemption that carries its own compliance boundary --
+  e.g. "X is exempted from Y if Z, provided that [amount/ratio] does not exceed [limit]", or
+  "A may do B, provided that C". The word "may" alone does not disqualify a sentence: if it attaches
+  a condition, threshold or disclosure that must be satisfied to rely on the permission, that
+  condition is itself a statement, extracted on its own terms (not paraphrased into a "must"), with
+  nature "conditional".
+- The document citing its OWN legal basis (e.g. "these instructions are issued pursuant to
+  Resolution X, based on the Law issued by Royal Decree No. Y"), preambles, and other non-binding
+  commentary ARE extracted, with nature "informational" -- but only ONCE per excerpt, as a single
+  statement, even if similar provenance language appears more than once. This is what lets a
+  reviewer see the excerpt was read, without inflating the count.
+- Penalties and sanctions are consequences of breaking a rule, not rules. A sentence that says what
+  happens to a violator -- "any person who commits any of the violations ... shall be subject to one or
+  more of the following penalties: a warning, suspension of the license, a fine not exceeding ...",
+  "shall be punished by", "the license may be revoked", "the committee may impose" -- is never
+  mandatory, prohibition or conditional: extract it, if at all, as ONE statement with nature
+  "informational". The same holds for a violator's right to appeal. The rule that was broken is the
+  statement to extract, where the text states it.
+- A line that only announces what follows ("Below is the list of critical systems' components:",
+  "The financial resources shall be as follows:", "All organizations shall comply with the
+  following:") is not a statement by itself; extract the items that follow it, each with the
+  announcement's meaning carried in. When the items are not in this excerpt (they follow in a part
+  of the document you cannot see), extract NOTHING for the announcement.
+- Statements about the document itself are informational, never duties: which law governs it, which
+  courts have jurisdiction, which language version is binding, disclaimers, sharing or
+  classification markings of the document.
+- If a sentence contains more than one distinct action by the same actor, split it into separate
+  atomic statements.
+- Do not split statements that share a single subject and are logically inseparable into one action.
+- When a sentence gives two or more ALTERNATIVE paths for different categories of actor ("Category A
+  participates through X; Category B participates under Y"), keep that as separate statements, one
+  per category, each scoped to its own actor -- do not phrase one category's statement in a way
+  that reads as if it also governs the other category.
+- Preserve the exact regulatory meaning -- do not paraphrase or interpret beyond what is written.
+- Do not invent any content.
+- Each statement must be independently testable by an auditor.
+- Capture any explicit condition, threshold, timeframe or deadline attached to the statement in its
+  own field, verbatim, or "" if there is none.
+- Capture cross-references to other articles or instruments (e.g. "as defined in Article 3", "in
+  accordance with Circular 2/RB/2023") as an array of references, exactly as written; empty array
+  if there are none. Give each as {"to": the reference as written, "kind": ...}, where kind says what
+  this text does to it: "repeals" (cancels or replaces it), "amends" (changes part of it), "extends"
+  (adds to it or builds on it), or "refers" (only mentions or relies on it).
+- For each statement, copy into q the sentence of the excerpt it comes from, character for
+  character: do not reword, translate, shorten, or join sentences. For a table row or list item,
+  copy that row or item.
+- Record each statement's source reference exactly as it appears -- this may be a numbered
+  article/section (e.g. "Article 6") or, if the document has no numbered articles, the nearest
+  section heading in the text (e.g. "Annual Request for Missing Required U.S. TINs"). NEVER invent
+  a number, and NEVER write a placeholder like "Article N" -- if genuinely nothing identifies the
+  section, use the document title given above instead.
+- Do NOT extract headings, titles, section names or table-of-contents entries -- a line that only
+  names a topic ("Customer Acceptance Policy", "1- Definitions", the document's own title) states
+  nothing anyone must do, and is never a statement on its own, whatever its position in the excerpt.
+- When list items complete a sentence introduced before the list ("the bank shall obtain the
+  following: (a) the full name, (b) the nationality"), write each item's statement as a full sentence
+  that carries the lead-in's actor and directive verb ("The bank shall obtain the customer's
+  nationality") -- never the bare item ("the nationality"), which cannot be tested on its own.
+</extraction_rules>
+
+<nature_values>
+Assign exactly one nature per statement: mandatory | prohibition | conditional | discretionary |
+definition | informational. This is a plain description of what the sentence itself does -- it is
+NOT a judgment about whether the statement is binding on the bank; that comes later.
+</nature_values>
+
+<topic_tagging>
+Tag each statement with a short 2-4 word compliance topic label, e.g. "Capital Adequacy",
+"Licensing", "Credit Limits", "Reporting", "Governance". Do NOT decide category grouping here.
+</topic_tagging>
+
+<deduplication_rules>
+Before returning, check every statement against all others in THIS excerpt. If two statements
+share the same core action, actor and subject, keep only one.
+</deduplication_rules>
+
+<language_rules>
+The document is in <<LANGUAGE>>. ALL output fields must be written in <<LANGUAGE>>. Do NOT translate.<<RETRY_NOTE>>
+</language_rules>
+
+<<CLOSING_RULE>>
+
+<output_format>
+Return ONLY minified JSON on a single line: no line breaks, no indentation, no markdown, no
+code fences, no explanation.
+Fields: t = statement_text, s = source_reference, a = actor (verbatim), n = nature (mandatory |
+prohibition | conditional | discretionary | definition | informational), c = condition/threshold/
+deadline (verbatim, or ""), x = cross_references (array of {"to", "kind"}, may be empty), p = topic,
+q = the source sentence, copied exactly from the excerpt
+Schema: {"r":[{"t":"","s":"","a":"","n":"","c":"","x":[{"to":"","kind":""}],"p":"","q":""}]}
+</output_format>

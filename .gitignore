@@ -1,0 +1,52 @@
+# ---- secrets: NEVER commit these ----
+.env
+.env.local
+# Any other copy of .env holds the same credentials. An example file with no
+# secrets may still be committed.
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ---- the deployment's own config; the *.example.yml files are the templates ----
+config/llm.yml
+config/uc15.yml
+config/page_noise.yml
+
+# ---- python virtual env & caches ----
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- generated output ----
+output/
+logs/
+*.log
+
+# ---- OS / editor cruft ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# UC-108 reader: Docling / OCR results per file (config/uc15.yml reader.cache_dir)
+.reader_cache/
+
+# UC-15 API service: hashed API keys (like .env, never committed) and the job file and audit log
+config/api_keys.yml
+api_data/
+
+# ---- build, coverage and packaging output ----
+build/
+dist/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ---- local databases and scratch ----
+*.sqlite3
+*.db
