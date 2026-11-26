@@ -2,10 +2,11 @@
 
 Takes a regulation's text, extracts its requirements, classifies them
 (OBL / COND / REG / DEF / INFO), designs the activities a bank needs for each
-one, and returns the result. With storage on (the default) it also saves the
-result, versioned, in UC-2's MSSQL database; with storage off it needs no
+one, and returns the result. With storage on it also saves the result,
+versioned, in UC-2's MSSQL database. Storage is off by default
+(`config/uc15.yml` `storage.enabled`), and with it off UC-15 needs no
 database at all. It is a library: the caller supplies the text and starts the
-analysis through `uc15.py`.
+analysis through `uc15.py`, or through the API service (`api/`, end of §2).
 
 - `processor/` is the analysis core. It never touches a database.
 - `storage/` is the storage layer: every database read and write.
@@ -109,7 +110,8 @@ model catalogue, copy `config/llm.example.yml` to `config/llm.yml` and edit it.
 
 ## 2. Run
 
-There is no API (deferred). Start an analysis through `uc15.py`:
+Start an analysis through `uc15.py`, or over HTTP through the API service (**API service**, at the end of this
+section):
 
 ```python
 import uc15
@@ -200,7 +202,7 @@ usable answer:
 - Record `status` and `failed` in the run's own status; UC-15 also logs them.
 - Empty input (every document's text empty) raises `ValueError`.
 
-**Storage on (the default):**
+**Storage on** (off by default; turn it on with `storage: {enabled: true}` in `config/uc15.yml`):
 - the saved model is used, unless a `model=` is passed;
 - every LLM call is recorded in `llm_usage`;
 - requirements and activities are saved, versioned, in UC-2's database.
