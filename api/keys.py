@@ -1,11 +1,12 @@
 """API keys: one per caller, kept hashed in a YAML file outside version control (config/api_keys.yml by default).
 
 Each key has a name (who it is, written to every log line and audit entry), a role, and for client keys the client.
-The client always comes from the key, never from a request. A later login or single sign-on can replace this file
-without changing the endpoints.
+The client always comes from the key, never from a request. A `gateway` key belongs to a front end's gateway: its
+requests must name the signed-in person in headers, and only its requests may (api/app.py).
 
     python -m api.keys add uc2-backend service
     python -m api.keys add bank-a-portal client --client "Bank A"
+    python -m api.keys add risknucleus gateway
     python -m api.keys list
 """
 import argparse
@@ -15,11 +16,19 @@ import os
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import yaml
 
-ROLES = ("service", "client", "reviewer", "admin")
+ROLES = ("service", "client", "reviewer", "admin", "gateway")
+
+
+@dataclass(frozen=True)
+class Viewer:
+    """The signed-in person a `gateway` key's request names (headers set by the gateway, as UC-108's Ask)."""
+    user: str
+    department: Optional[str] = None
+    roles: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -27,6 +36,11 @@ class Caller:
     name: str
     role: str
     client: Optional[str] = None
+    person: Optional[Viewer] = None         # only on a `gateway` key's request, and always there
+
+    @property
+    def user(self) -> Optional[str]:
+        return self.person.user if self.person else None
 
 
 def hash_key(key: str) -> str:

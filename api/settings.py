@@ -17,6 +17,11 @@ DEFAULTS = {
     "requests_per_minute": 60,              # per key
     "result_days": 7,                       # a finished result is deleted after this many days ...
     "collected_grace_minutes": 60,          # ... or this long after it was first collected
+    # a `gateway` key's request names the signed-in person in these headers (UC-108's names)
+    "user_header": "X-User",
+    "department_header": "X-Department",
+    "roles_header": "X-Roles",              # comma-separated
+    "analysis_roles": [],                   # X-Roles values that may start, read and cancel analyses; none by default
 }
 
 
@@ -33,6 +38,13 @@ def load(overrides: dict = None) -> dict:
         if isinstance(default, (int, float)) and not isinstance(default, bool):
             if not isinstance(out[name], (int, float)) or isinstance(out[name], bool) or out[name] <= 0:
                 raise ValueError(f"uc15.yml api.{name} must be a positive number, got {out[name]!r}")
+    for name in ("user_header", "department_header", "roles_header"):
+        if not (isinstance(out[name], str) and out[name].strip()):
+            raise ValueError(f"uc15.yml api.{name} must be a header name, got {out[name]!r}")
+    roles = out["analysis_roles"]
+    if not (isinstance(roles, list) and all(isinstance(r, str) and r.strip() for r in roles)):
+        raise ValueError(f"uc15.yml api.analysis_roles must be a list of role names, got {roles!r}")
+    out["analysis_roles"] = [r.strip() for r in roles]
     for name in ("data_dir", "keys_file"):
         if not os.path.isabs(out[name]):
             out[name] = os.path.join(ROOT, out[name])

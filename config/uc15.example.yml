@@ -51,7 +51,8 @@ reader:
   cache_dir: .reader_cache
 
 # UC-15's API service (api/; run: python -m uvicorn api.app:create_app --factory --port 8015, behind a TLS proxy).
-# Leave out to use these defaults. Keys: python -m api.keys add <name> <role> [--client <client>].
+# Leave out to use these defaults. Keys: python -m api.keys add <name> <role> [--client <client>]
+# (roles: service, client, reviewer, admin, gateway).
 # api:
 #   data_dir: api_data                 # the job file (jobs.sqlite3) and the audit log (audit.jsonl)
 #   keys_file: config/api_keys.yml     # hashed keys; never commit it
@@ -62,7 +63,12 @@ reader:
 #   max_body_bytes: 83886080           # per request (80 MB); set the proxy's limit too
 #   max_findings: 500                  # per feedback request
 #   cost_cap_per_job_usd: 2.0          # a job stops before the call that would start past this
-#   daily_cap_per_key_usd: 10.0        # per key per UTC day
-#   requests_per_minute: 60            # per key
+#   daily_cap_per_key_usd: 10.0        # per key per UTC day (a gateway key: all its people together)
+#   requests_per_minute: 60            # per key; per person on a gateway key
 #   result_days: 7                     # finished results are deleted after this ...
 #   collected_grace_minutes: 60        # ... or this long after first collected
+#   # a gateway key's requests must name the signed-in person in these headers; no other key's may
+#   user_header: X-User
+#   department_header: X-Department
+#   roles_header: X-Roles              # comma-separated
+#   analysis_roles: []                 # X-Roles values that may start, read and cancel their own analyses

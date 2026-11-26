@@ -49,7 +49,7 @@ def env(tmp_path, monkeypatch):
     keyfile = str(tmp_path / "keys.yml")
     keys = {name: keys_mod.add(keyfile, name, role, client) for name, role, client in
             [("uc2", "service", None), ("uc2b", "service", None), ("bank-a", "client", "Bank A"),
-             ("lead", "reviewer", None), ("ops", "admin", None)]}
+             ("lead", "reviewer", None), ("ops", "admin", None), ("rn", "gateway", None)]}
 
     def make(**over):
         return TestClient(create_app(dict({"data_dir": str(tmp_path / "data"), "keys_file": keyfile,
@@ -121,6 +121,12 @@ def test_another_callers_job_looks_like_no_job(env):
     wait(c, env, job["job_id"])
     assert c.get(f"/v1/analyses/{job['job_id']}", headers=H(env, "uc2b")).status_code == 404
     assert c.post(f"/v1/analyses/{job['job_id']}/cancel", headers=H(env, "uc2b")).status_code == 404
+    assert c.get("/v1/analyses/no-such-job", headers=H(env, "uc2b")).status_code == 404
+    log = env["data"] / "audit.jsonl"
+    denied = [e for e in map(json.loads, open(log, encoding="utf-8")) if e["event"] == "access_denied"]
+    assert [(e["job_id"], e["caller"]) for e in denied] == [(job["job_id"], "uc2b")] * 2   # the made-up id: none
+    assert all(e["request_id"] for e in denied)
+    assert audit_mod.verify(str(log))[0]
 
 
 def test_idempotency_key_returns_the_same_job_and_refuses_a_different_request(env):
@@ -293,7 +299,9 @@ def test_a_restart_marks_unfinished_jobs_interrupted(env):
     job = c.post("/v1/analyses", json=DOC, headers=H(env, "uc2")).json()
     c2 = env["make"]()                                             # a new process on the same job file
     assert c2.get(f"/v1/analyses/{job['job_id']}", headers=H(env, "uc2")).json()["state"] == "interrupted"
+    c.app.state.store.set_paused(True)                             # the held job stops at its next call ...
     GATE["event"].set()
+    c.app.state.runner.pool.shutdown(wait=True)                    # ... before this test's fake model is removed
 
 
 def test_errors_are_plain_and_carry_no_internals(env, monkeypatch):
@@ -313,3 +321,117 @@ def test_rate_limit_per_key(env):
 def test_keys_file_holds_only_hashes(env, tmp_path):
     text = (tmp_path / "keys.yml").read_text(encoding="utf-8")
     assert all(k not in text for k in env["keys"].values()) and "sha256" in text
+
+
+# ------------------------------------------------------------------------- people, through a gateway key (A1) --
+ANALYST = "uc15.analyst"
+
+
+def P(env, user, roles=ANALYST, **extra):
+    """A request from the gateway key on behalf of a signed-in person."""
+    return {"Authorization": f"Bearer {env['keys']['rn']}", "X-User": user, "X-Department": "Compliance",
+            "X-Roles": roles, **extra}
+
+
+def wait_as(client, headers, job_id, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        body = client.get(f"/v1/analyses/{job_id}", headers=headers).json()
+        if body["state"] not in ("queued", "running"):
+            return body
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def audit_entries(env, event):
+    return [e for e in map(json.loads, open(env["data"] / "audit.jsonl", encoding="utf-8")) if e["event"] == event]
+
+
+def test_only_a_gateway_key_may_name_a_person_and_it_must(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    gateway_alone = {"Authorization": f"Bearer {env['keys']['rn']}"}
+    r = c.get("/v1/about", headers=gateway_alone)
+    assert r.status_code == 400 and "must name a person (X-User)" in r.json()["error"]
+    r = c.get("/v1/about", headers=H(env, "uc2", **{"X-User": "ali"}))
+    assert r.status_code == 400 and r.json()["error"] == "only a gateway key may name a person"
+    assert c.get("/v1/about", headers=P(env, "a" * 201)).status_code == 400
+    assert c.get("/v1/about", headers=P(env, "ali")).status_code == 200
+    assert c.get("/v1/about", headers=H(env, "uc2")).status_code == 200          # UC-2's key as before
+    refused = [(e["caller"], e["reason"]) for e in audit_entries(env, "refused")]
+    assert ("rn", "a gateway request must name a person (X-User)") in refused
+    assert ("uc2", "only a gateway key may name a person") in refused
+
+
+def test_people_need_a_listed_role_and_reach_only_analyses(env):
+    closed = env["make"]()                                                       # analysis_roles: none by default
+    assert closed.post("/v1/analyses", json=DOC, headers=P(env, "ali")).status_code == 403
+    c = env["make"](analysis_roles=[ANALYST])
+    r = c.post("/v1/analyses", json=DOC, headers=P(env, "ali", roles="uc15.viewer"))
+    assert r.status_code == 403 and r.json()["error"] == "this person's roles can't do this"
+    r = c.post("/v1/analyses", json=DOC, headers=P(env, "ali", roles=f"uc15.viewer, {ANALYST}"))
+    assert r.status_code == 202
+    wait_as(c, P(env, "ali"), r.json()["job_id"])                              # never leave a job running
+    for method, path, body in [("post", "/v1/feedback", {"findings": [{}], "result": {}}),
+                               ("get", "/v1/feedback", None),
+                               ("post", "/v1/feedback/1/review", {"decision": "accepted"}),
+                               ("post", "/v1/admin/pause", None)]:
+        r = getattr(c, method)(path, headers=P(env, "ali"), **({"json": body} if body else {}))
+        assert (r.status_code, r.json()["error"]) == (403, "not open to people yet"), path
+
+
+def test_people_see_only_their_own_jobs_and_the_audit_names_them(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
+    assert job["submitted_by"] == "ali"
+    done = wait_as(c, P(env, "ali"), job["job_id"])
+    assert done["state"] == "done" and done["submitted_by"] == "ali" and done["result"]
+    assert c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "sara")).status_code == 404
+    assert c.post(f"/v1/analyses/{job['job_id']}/cancel", headers=P(env, "sara")).status_code == 404
+    assert c.get(f"/v1/analyses/{job['job_id']}", headers=H(env, "uc2")).status_code == 404
+    denied = [(e["caller"], e.get("person")) for e in audit_entries(env, "access_denied")]
+    assert denied == [("rn", "sara"), ("rn", "sara"), ("uc2", None)]
+    assert audit_entries(env, "job_submitted")[-1]["person"] == "ali"
+    calls = audit_entries(env, "model_call")
+    assert calls and all((e["caller"], e["person"]) == ("rn", "ali") for e in calls)
+    assert audit_entries(env, "job_finished")[-1]["person"] == "ali"
+    assert c.app.state.store.daily_cost("rn") > 0                                # the cost cap stays per key
+    assert audit_mod.verify(str(env["data"] / "audit.jsonl"))[0]
+
+
+def test_an_idempotency_key_is_per_person(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    ali = c.post("/v1/analyses", json=DOC, headers=P(env, "ali", **{"Idempotency-Key": "k1"})).json()
+    sara = c.post("/v1/analyses", json=DOC, headers=P(env, "sara", **{"Idempotency-Key": "k1"})).json()
+    again = c.post("/v1/analyses", json=DOC, headers=P(env, "ali", **{"Idempotency-Key": "k1"})).json()
+    assert ali["job_id"] != sara["job_id"] and again["job_id"] == ali["job_id"] and again["repeated"] is True
+    wait_as(c, P(env, "ali"), ali["job_id"])
+    wait_as(c, P(env, "sara"), sara["job_id"])
+
+
+def test_the_request_limit_is_per_person_on_a_gateway_key(env):
+    c = env["make"](analysis_roles=[ANALYST], requests_per_minute=2)
+    assert [c.get("/v1/about", headers=P(env, "ali")).status_code for _ in range(3)] == [200, 200, 429]
+    assert c.get("/v1/about", headers=P(env, "sara")).status_code == 200
+
+
+def test_a_job_file_from_before_people_gains_the_submitted_by_column(tmp_path):
+    import sqlite3
+    from api.jobs import JobStore
+    old = sqlite3.connect(tmp_path / "jobs.sqlite3")
+    old.executescript("""
+        CREATE TABLE jobs (job_id TEXT PRIMARY KEY, caller TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL,
+            idempotency_key TEXT, input_sha256 TEXT NOT NULL, regulation_id INTEGER, request_id TEXT,
+            created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, collected_at TEXT,
+            cost_usd REAL NOT NULL DEFAULT 0, model_calls INTEGER NOT NULL DEFAULT 0,
+            cancel_requested INTEGER NOT NULL DEFAULT 0, status TEXT, error TEXT, result TEXT);
+        CREATE UNIQUE INDEX jobs_idempotency ON jobs (caller, idempotency_key) WHERE idempotency_key IS NOT NULL;
+        INSERT INTO jobs (job_id, caller, kind, state, idempotency_key, input_sha256, created_at)
+            VALUES ('j1', 'uc2', 'full', 'done', 'k1', 'x', '2026-11-01T00:00:00+00:00');""")
+    old.close()
+    store = JobStore(str(tmp_path))
+    assert store.get("j1")["submitted_by"] is None
+    job, created = store.create("uc2", "full", "x", "k1", None, "r1")
+    assert job["job_id"] == "j1" and not created                               # the old key still finds its job
+    indexes = {r["name"] for r in store._q("PRAGMA index_list(jobs)")}
+    assert "jobs_idempotency_person" in indexes and "jobs_idempotency" not in indexes
+

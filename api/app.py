@@ -10,6 +10,10 @@
     POST /v1/feedback/{id}/review       reviewer    accept / reject, scope client / general; the reviewer is the key
     POST /v1/admin/pause | /resume      admin       the kill switch, no redeploy
 
+A `gateway` key's request must name the signed-in person (api.user_header, X-User by default; department and roles
+headers too); no other key's request may. People may start, read and cancel their own analyses when one of their
+roles is in api.analysis_roles, and nothing else yet. Jobs and audit entries record the person beside the key.
+
 Run: venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015 (behind a TLS proxy)."""
 import base64
 import contextlib
@@ -21,6 +25,7 @@ import logging
 import secrets
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -32,7 +37,7 @@ import uc15
 from api import settings as api_settings
 from api.audit import AuditLog
 from api.jobs import JobStore
-from api.keys import Caller, KeyRing
+from api.keys import Caller, KeyRing, Viewer
 from api.runner import Runner
 
 log = logging.getLogger("uc15.api")
@@ -210,6 +215,30 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         log.exception("[request=%s] unexpected error", rid)
         return JSONResponse({"error": "internal error", "request_id": rid}, status_code=500)
 
+    def refuse(request: Request, status: int, reason: str, who: Optional[Caller] = None):
+        audit.write("refused", reason=reason, caller=who.name if who else None, path=request.url.path,
+                    request_id=request.state.request_id)
+        raise HTTPException(status, reason)
+
+    def header(request: Request, who: Caller, name: str) -> Optional[str]:
+        value = (request.headers.get(s[name]) or "").strip()
+        if len(value) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            refuse(request, 400, f"{s[name]} must be at most 200 characters, with no control characters", who)
+        return value or None
+
+    def person(request: Request, who: Caller) -> Optional[Viewer]:
+        """The person a gateway key's request names; only a gateway key may name one, and it must."""
+        user = header(request, who, "user_header")
+        if who.role != "gateway":
+            if user:
+                refuse(request, 400, "only a gateway key may name a person", who)
+            return None
+        if not user:
+            refuse(request, 400, f"a gateway request must name a person ({s['user_header']})", who)
+        roles = header(request, who, "roles_header") or ""
+        return Viewer(user, header(request, who, "department_header"),
+                      tuple(r.strip() for r in roles.split(",") if r.strip()))
+
     def caller(request: Request, authorization: Optional[str] = Header(None)) -> Caller:
         key = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None
         who = keys.lookup(key)
@@ -218,13 +247,24 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                         request_id=request.state.request_id)
             raise HTTPException(401, "a valid API key is required (Authorization: Bearer <key>)",
                                 headers={"WWW-Authenticate": "Bearer"})
-        if not limiter.allow(who.name):
-            raise HTTPException(429, f"over {s['requests_per_minute']} requests a minute for this key")
+        named = person(request, who)
+        if named:
+            who = replace(who, person=named)
+        if not limiter.allow(f"{who.name}/{who.user}" if named else who.name):   # people: a limit each
+            raise HTTPException(429, f"over {s['requests_per_minute']} requests a minute for this "
+                                     f"{'person' if named else 'key'}")
         request.state.caller = who
         return who
 
     def role(*allowed: str):
         def check(who: Caller = Depends(caller)) -> Caller:
+            if who.role == "gateway":
+                # people: analyses only for now (corrections and review wait on the client and role decisions)
+                if "service" not in allowed:
+                    raise HTTPException(403, "not open to people yet")
+                if not set(who.person.roles) & set(s["analysis_roles"]):
+                    raise HTTPException(403, "this person's roles can't do this")
+                return who
             if who.role not in allowed:
                 raise HTTPException(403, f"this key's role ({who.role}) can't do this")
             return who
@@ -234,9 +274,12 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         """Deletes stored results past their time (they hold document text); run on each job request."""
         store.purge(s["result_days"], s["collected_grace_minutes"])
 
-    def own_job(job_id: str, who: Caller) -> dict:
+    def own_job(job_id: str, who: Caller, request: Request) -> dict:
         job = store.get(job_id)
-        if job is None or job["caller"] != who.name:          # another caller's job looks like no job
+        if job is None or job["caller"] != who.name or job["submitted_by"] != who.user:   # another's job: no job
+            if job is not None:                                # ... but the attempt is recorded (a made-up id isn't)
+                audit.write("access_denied", job_id=job_id, caller=who.name, person=who.user,
+                            request_id=request.state.request_id)
             raise HTTPException(404, "no such job")
         return job
 
@@ -276,7 +319,7 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                 raise HTTPException(409, f"regulation {body.regulation_id} is already being analysed "
                                          f"(job {running})")
         job, created = store.create(who.name, body.layers, fingerprint, idempotency_key, body.regulation_id,
-                                    request.state.request_id)
+                                    request.state.request_id, submitted_by=who.user)
         if not created:
             if job["input_sha256"] != fingerprint:
                 raise HTTPException(422, "this Idempotency-Key was used with a different request")
@@ -291,7 +334,8 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                 return uc15.analyze_requirements(documents, hooks=hooks, **common)
             return uc15.analyze(documents, selection=body.selection, hooks=hooks, **common)
 
-        audit.write("job_submitted", job_id=job["job_id"], caller=who.name, request_id=request.state.request_id,
+        audit.write("job_submitted", job_id=job["job_id"], caller=who.name, person=who.user,
+                    request_id=request.state.request_id,
                     kind=body.layers, input_sha256=fingerprint, regulation_id=body.regulation_id,
                     version_id=body.version_id, documents=len(body.documents), client_document=body.client_document,
                     model=body.model)
@@ -299,9 +343,9 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}"}
 
     @app.get("/v1/analyses/{job_id}")
-    def get_analysis(job_id: str, who: Caller = Depends(role("service"))):
+    def get_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
         purge()
-        job = own_job(job_id, who)
+        job = own_job(job_id, who, request)
         out = store.public(job)
         if job["state"] == "done":
             result = store.result(job_id)
@@ -315,11 +359,12 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
 
     @app.post("/v1/analyses/{job_id}/cancel")
     def cancel_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
-        job = own_job(job_id, who)
+        job = own_job(job_id, who, request)
         if job["state"] not in ("queued", "running"):
             return store.public(job)
         state = store.request_cancel(job_id)
-        audit.write("job_cancel_requested", job_id=job_id, caller=who.name, request_id=request.state.request_id,
+        audit.write("job_cancel_requested", job_id=job_id, caller=who.name, person=who.user,
+                    request_id=request.state.request_id,
                     state=state)
         return store.public(store.get(job_id))
 

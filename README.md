@@ -398,8 +398,15 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 | `POST /v1/feedback/{id}/review` | reviewer | `accepted` / `rejected`, scope `client` / `general`; the reviewer is the key |
 | `POST /v1/admin/pause`, `/resume` | admin | the kill switch |
 
-- **Keys** (`config/api_keys.yml`, never committed): name, role (`service`, `client`, `reviewer`, `admin`), and the
-  client for client keys. Sent as `Authorization: Bearer <key>`. Another caller's job answers 404.
+- **Keys** (`config/api_keys.yml`, never committed): name, role (`service`, `client`, `reviewer`, `admin`,
+  `gateway`), and the client for client keys. Sent as `Authorization: Bearer <key>`. Another caller's job answers
+  404, the same as no job, and the attempt is written to the audit log as `access_denied`.
+- **People, through a gateway key:** a front end's gateway holds a `gateway` key and names the signed-in person in
+  `X-User`, `X-Department` and `X-Roles` (header names in `api:`). A gateway request must name a person, and no other
+  key's request may (`400`). A person may start, read and cancel their own analyses when one of their roles is listed
+  in `api.analysis_roles` (none by default); corrections, the review queue and pause stay closed to people for now.
+  Jobs record the person (`submitted_by`) and every audit entry names them beside the key. The request limit is per
+  person; the daily cost cap stays per key, so it covers all of a gateway's people together.
 - **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
   holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
   `interrupted`; send it again. Results are deleted 60 minutes after first collected, or after 7 days. One service
@@ -411,7 +418,7 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   one job at a time per regulation (`409`). All in `config/uc15.yml`'s `api:` section
   (`config/uc15.example.yml`).
 - **Audit log** (`api_data/audit.jsonl`): every job, model call (model, host, tokens, cost, fingerprints), cancel,
-  feedback and review decision, with the caller and request ID; each line carries the previous line's hash.
+  feedback and review decision, and every attempt to reach another caller's job, with the caller and request ID; each line carries the previous line's hash.
   `python -m api.audit verify` finds an edited line. Never document text, findings or comments.
 - **Errors:** `401` / `403` keys, `404`, `409`, `413` size, `422` bad body (with the problems), `429` limits, `503`
   paused or no storage; an unexpected error answers `{"error": "internal error", "request_id"}`, details only in

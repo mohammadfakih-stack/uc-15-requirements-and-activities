@@ -17,6 +17,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     caller TEXT NOT NULL,
+    submitted_by TEXT,
     kind TEXT NOT NULL,
     state TEXT NOT NULL,
     idempotency_key TEXT,
@@ -34,16 +35,22 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     result TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency ON jobs (caller, idempotency_key)
-    WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_regulation ON jobs (regulation_id, state);
 CREATE TABLE IF NOT EXISTS spend (caller TEXT NOT NULL, day TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0,
                                   PRIMARY KEY (caller, day));
 CREATE TABLE IF NOT EXISTS service (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
-_PUBLIC = ("job_id", "kind", "state", "regulation_id", "created_at", "started_at", "finished_at", "cost_usd",
-           "model_calls", "status", "error")
+# An idempotency key is per caller and person (a gateway key serves many people). Built after _upgrade().
+_INDEXES = """
+DROP INDEX IF EXISTS jobs_idempotency;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency_person
+    ON jobs (caller, COALESCE(submitted_by, ''), idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+"""
+
+_PUBLIC = ("job_id", "submitted_by", "kind", "state", "regulation_id", "created_at", "started_at", "finished_at",
+           "cost_usd", "model_calls", "status", "error")
 
 
 def now() -> str:
@@ -64,6 +71,14 @@ class JobStore:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
+            self._upgrade()
+            self._db.executescript(_INDEXES)
+
+    def _upgrade(self) -> None:
+        """A job file from before 2026-11-26 has no submitted_by column: add it (its jobs are all a key's own)."""
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "submitted_by" not in columns:
+            self._db.execute("ALTER TABLE jobs ADD COLUMN submitted_by TEXT")
 
     def _q(self, sql: str, args=()):
         with self._lock:
@@ -75,19 +90,21 @@ class JobStore:
 
     # ---- jobs ------------------------------------------------------------------------------------------------- #
     def create(self, caller: str, kind: str, input_sha256: str, idempotency_key: Optional[str],
-               regulation_id: Optional[int], request_id: str):
-        """(job, created): an existing job when this caller already used the idempotency key."""
+               regulation_id: Optional[int], request_id: str, submitted_by: Optional[str] = None):
+        """(job, created): an existing job when this caller (and person) already used the idempotency key."""
         with self._lock:
             if idempotency_key:
-                row = self._db.execute("SELECT * FROM jobs WHERE caller = ? AND idempotency_key = ?",
-                                       (caller, idempotency_key)).fetchone()
+                row = self._db.execute("SELECT * FROM jobs WHERE caller = ? AND COALESCE(submitted_by, '') = ? "
+                                       "AND idempotency_key = ?",
+                                       (caller, submitted_by or "", idempotency_key)).fetchone()
                 if row:
                     return dict(row), False
             job_id = secrets.token_hex(8)
             self._db.execute(
-                "INSERT INTO jobs (job_id, caller, kind, state, idempotency_key, input_sha256, regulation_id, "
-                "request_id, created_at) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
-                (job_id, caller, kind, idempotency_key, input_sha256, regulation_id, request_id, now()))
+                "INSERT INTO jobs (job_id, caller, submitted_by, kind, state, idempotency_key, input_sha256, "
+                "regulation_id, request_id, created_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+                (job_id, caller, submitted_by, kind, idempotency_key, input_sha256, regulation_id, request_id,
+                 now()))
             return dict(self._db.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()), True
 
     def get(self, job_id: str) -> Optional[dict]:

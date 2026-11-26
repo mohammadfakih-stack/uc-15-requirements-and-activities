@@ -52,7 +52,7 @@ class Runner:
         def on_usage(u: dict) -> None:
             cost = float(u.get("cost") or 0)
             store.add_call(job_id, caller.name, cost)
-            self.audit.write("model_call", job_id=job_id, caller=caller.name, request_id=request_id,
+            self.audit.write("model_call", job_id=job_id, caller=caller.name, person=caller.user, request_id=request_id,
                              model=u.get("model_name") or u.get("model"), host=u.get("provider_name"),
                              upstream=u.get("provider"), prompt_tokens=u.get("prompt_tokens"),
                              completion_tokens=u.get("completion_tokens"), cost_usd=cost,
@@ -62,7 +62,7 @@ class Runner:
         return {"before_call": before_call, "on_usage": on_usage}
 
     def _run(self, job_id, caller, request_id, work, regulation_id, client_document) -> None:
-        tag = f"[caller={caller.name} request={request_id} job={job_id}]"
+        tag = f"[caller={caller.name}{'/' + caller.user if caller.user else ''} request={request_id} job={job_id}]"
         if regulation_id is not None:
             with self._lock:
                 if regulation_id in self._regulations:          # the API refuses this first; a guard for races
@@ -79,7 +79,8 @@ class Runner:
             except RunStopped as e:
                 state = "cancelled" if str(e) == "cancelled" else "stopped"
                 self.store.finish(job_id, state, error=str(e)[:300])
-                self.audit.write("job_finished", job_id=job_id, caller=caller.name, request_id=request_id,
+                self.audit.write("job_finished", job_id=job_id, caller=caller.name, person=caller.user,
+                                 request_id=request_id,
                                  state=state, reason=str(e)[:300], cost_usd=self.store.job_cost(job_id))
                 log.info("%s %s: %s", tag, state, e)
                 return
@@ -87,11 +88,13 @@ class Runner:
                 log.exception("%s failed", tag)
                 message = f"{type(e).__name__}: {str(e)[:200]}"
                 self.store.finish(job_id, "failed", error=message)
-                self.audit.write("job_finished", job_id=job_id, caller=caller.name, request_id=request_id,
+                self.audit.write("job_finished", job_id=job_id, caller=caller.name, person=caller.user,
+                                 request_id=request_id,
                                  state="failed", reason=type(e).__name__, cost_usd=self.store.job_cost(job_id))
                 return
             self.store.finish(job_id, "done", status=result.get("status"), result=result)
-            self.audit.write("job_finished", job_id=job_id, caller=caller.name, request_id=request_id,
+            self.audit.write("job_finished", job_id=job_id, caller=caller.name, person=caller.user,
+                             request_id=request_id,
                              state="done", status=result.get("status"),
                              requirements=len(result.get("requirements") or []),
                              activities=len(result.get("activities") or []),
