@@ -407,6 +407,12 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   in `api.analysis_roles` (none by default); corrections, the review queue and pause stay closed to people for now.
   Jobs record the person (`submitted_by`) and every audit entry names them beside the key. The request limit is per
   person; the daily cost cap stays per key, so it covers all of a gateway's people together.
+- **Reading a result in pages:** `GET /v1/analyses/{id}/requirements` (filters `q`, `disposition`, `type`, `review`,
+  `document`), `/requirements/{local_id}` (one requirement with its activity and source text), `/activities`
+  (filters `needed`, default true, `priority`, `frequency_type`, `department`), `/flags` and `/sections`. Lists come
+  as `{total, page, size, items}`, 50 a page by default and at most 200. `409` before the job is done, `410` once
+  its result is deleted. A person's `GET /v1/analyses/{id}` gives summary counts instead of the full result; a
+  machine caller's still gives the whole result.
 - **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
   holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
   `interrupted`; send it again. Results are deleted 7 days after the job finished (`result_days`); a machine

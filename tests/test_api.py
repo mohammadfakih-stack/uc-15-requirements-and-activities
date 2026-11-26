@@ -384,7 +384,7 @@ def test_people_see_only_their_own_jobs_and_the_audit_names_them(env):
     job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
     assert job["submitted_by"] == "ali"
     done = wait_as(c, P(env, "ali"), job["job_id"])
-    assert done["state"] == "done" and done["submitted_by"] == "ali" and done["result"]
+    assert done["state"] == "done" and done["submitted_by"] == "ali" and done["summary"]["requirements"]
     assert c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "sara")).status_code == 404
     assert c.post(f"/v1/analyses/{job['job_id']}/cancel", headers=P(env, "sara")).status_code == 404
     assert c.get(f"/v1/analyses/{job['job_id']}", headers=H(env, "uc2")).status_code == 404
@@ -447,10 +447,10 @@ def _backdate(c, job_id, column, **ago):
 def test_a_persons_result_is_kept_however_often_it_is_read(env):
     c = env["make"](analysis_roles=[ANALYST])
     job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
-    assert wait_as(c, P(env, "ali"), job["job_id"])["result"]                   # read once: collected
+    assert wait_as(c, P(env, "ali"), job["job_id"])["summary"]                  # read once: collected
     _backdate(c, job["job_id"], "collected_at", hours=2)                         # well past the 60 minutes
     again = c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "ali"))
-    assert again.status_code == 200 and again.json()["result"]
+    assert again.status_code == 200 and again.json()["summary"]
 
 
 def test_a_machine_callers_result_still_goes_an_hour_after_it_is_read(env):
@@ -482,3 +482,125 @@ def test_a_persons_job_without_a_result_is_not_410(env):
     wait_as(c, P(env, "ali"), held["job_id"])
     r = c.get(f"/v1/analyses/{queued['job_id']}", headers=P(env, "ali"))
     assert r.status_code == 200 and r.json()["state"] == "cancelled" and "result" not in r.json()
+
+
+# ------------------------------------------------------------------------------ paged reads of a result (A4) --
+def _big_result(n=120):
+    """A made-up finished result: n requirements, one activity entry each (every odd one needed)."""
+    requirements, activities = [], []
+    for i in range(1, n + 1):
+        rid = f"R{i:04d}"
+        requirements.append({
+            "requirement_local_id": rid, "title": f"Requirement {i}",
+            "description": "Report every BREACH" if i % 7 == 0 else "Keep records",
+            "quote": f"quote {i}", "disposition": ("OBL", "DEF", "INFO")[i % 3],
+            "requirement_type": ("Reporting", "Framework")[i % 2], "needs_manual_review": i % 10 == 0,
+            "source_document": "annex" if i % 4 == 0 else "main_body", "chunk_id": i % 5})
+        activities.append({"requirement_local_id": rid, "activity_needed": i % 2 == 1,
+                           **({"title": f"Activity {i}", "priority": "High" if i % 3 == 0 else "Low",
+                               "frequency_type": "Annual", "suggested_department": "Compliance"}
+                              if i % 2 == 1 else {"why_not": "a definition"})})
+    return {"status": "completed", "requirements": requirements, "activities": activities,
+            "chunk_texts": {str(k): f"chunk {k} text" for k in range(5)},
+            "flagged_sections": [{"section": "3"}], "failed": [], "selection": {"detected": False},
+            "gap_check": {"added": 1}, "review": {"shown": 3}, "sections": [{"reference": "1"}],
+            "reading": [{"document": "main_body", "reader": "text"}]}
+
+
+def _stored_job(c, caller="rn", person="ali", state="done"):
+    """A job put straight into the job file (no model calls), finished with _big_result()."""
+    store = c.app.state.store
+    job, _ = store.create(caller, "full", "x", None, None, "r1", submitted_by=person)
+    if state == "done":
+        store.finish(job["job_id"], "done", status="completed", result=_big_result())
+    return job["job_id"]
+
+
+def test_requirements_come_in_pages_of_50_up_to_200(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _stored_job(c)
+    url = f"/v1/analyses/{job}/requirements"
+    first = c.get(url, headers=P(env, "ali")).json()
+    assert (first["total"], first["page"], first["size"], len(first["items"])) == (120, 1, 50, 50)
+    assert first["items"][0]["requirement_local_id"] == "R0001"
+    assert first["items"][0]["activity"] == {"activity_needed": True, "title": "Activity 1", "priority": "Low"}
+    assert first["items"][1]["activity"] == {"activity_needed": False, "title": None, "priority": None}
+    assert len(c.get(url, params={"page": 3}, headers=P(env, "ali")).json()["items"]) == 20
+    assert c.get(url, params={"page": 4}, headers=P(env, "ali")).json()["items"] == []
+    assert len(c.get(url, params={"size": 200}, headers=P(env, "ali")).json()["items"]) == 120
+    assert c.get(url, params={"size": 201}, headers=P(env, "ali")).status_code == 422
+    assert c.get(url, params={"page": 0}, headers=P(env, "ali")).status_code == 422
+
+
+def test_requirements_filter_by_text_disposition_type_review_and_document(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _stored_job(c)
+    url = f"/v1/analyses/{job}/requirements"
+
+    def total(**params):
+        return c.get(url, params=params, headers=P(env, "ali")).json()["total"]
+    assert total(q="breach") == 120 // 7                                         # any case, in the description
+    assert total(q="Requirement 11") == 1 + 10                                   # 11, and 110-119
+    assert total(disposition="OBL") == 40 and total(type="Reporting") == 60
+    assert total(review="true") == 12 and total(review="false") == 108
+    assert total(document="annex") == 30
+    assert total(disposition="OBL", document="annex") == 10
+
+
+def test_one_requirement_comes_with_its_activity_and_source_text(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _stored_job(c)
+    one = c.get(f"/v1/analyses/{job}/requirements/R0007", headers=P(env, "ali")).json()
+    assert one["title"] == "Requirement 7" and one["source_text"] == "chunk 2 text"
+    assert one["activity"]["title"] == "Activity 7" and one["activity"]["frequency_type"] == "Annual"
+    r = c.get(f"/v1/analyses/{job}/requirements/R9999", headers=P(env, "ali"))
+    assert (r.status_code, r.json()["error"]) == (404, "no such requirement")
+
+
+def test_activities_page_the_needed_ones_by_default(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _stored_job(c)
+    url = f"/v1/analyses/{job}/activities"
+
+    def total(**params):
+        return c.get(url, params=params, headers=P(env, "ali")).json()["total"]
+    assert total() == 60 and total(needed="false") == 60
+    assert total(priority="High") == 20 and total(department="Compliance", frequency_type="Annual") == 60
+    assert total(department="Finance") == 0
+
+
+def test_flags_and_sections(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _stored_job(c)
+    flags = c.get(f"/v1/analyses/{job}/flags", headers=P(env, "ali")).json()
+    assert flags == {"flagged_sections": [{"section": "3"}], "failed": [], "selection": {"detected": False},
+                     "gap_check": {"added": 1}, "review": {"shown": 3}}
+    sections = c.get(f"/v1/analyses/{job}/sections", headers=P(env, "ali")).json()
+    assert sections == {"sections": [{"reference": "1"}], "reading": [{"document": "main_body", "reader": "text"}]}
+
+
+def test_paged_reads_answer_409_before_done_410_once_deleted_and_404_to_others(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    queued = _stored_job(c, state="queued")
+    r = c.get(f"/v1/analyses/{queued}/requirements", headers=P(env, "ali"))
+    assert (r.status_code, r.json()["error"]) == (409, "the analysis is queued: there is no result to read")
+    job = _stored_job(c)
+    for path in ("requirements", "requirements/R0001", "activities", "flags", "sections"):
+        assert c.get(f"/v1/analyses/{job}/{path}", headers=P(env, "sara")).status_code == 404, path
+    assert len(audit_entries(env, "access_denied")) == 5
+    _backdate(c, job, "finished_at", days=8)
+    r = c.get(f"/v1/analyses/{job}/requirements", headers=P(env, "ali"))
+    assert (r.status_code, r.json()["error"]) == (
+        410, "the result was deleted 7 days after the analysis finished; run it again")
+
+
+def test_a_person_gets_summary_counts_and_a_machine_caller_the_whole_result(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    mine = c.get(f"/v1/analyses/{_stored_job(c)}", headers=P(env, "ali")).json()
+    assert "result" not in mine and mine["disclosure"]["ai_generated"] is True
+    assert mine["summary"] == {"requirements": 120, "by_disposition": {"OBL": 40, "DEF": 40, "INFO": 40},
+                               "activities_needed": 60, "needs_review": 12, "flagged_sections": 1, "failed": 0}
+    theirs = c.get(f"/v1/analyses/{_stored_job(c, caller='uc2', person=None)}", headers=H(env, "uc2")).json()
+    assert len(theirs["result"]["requirements"]) == 120 and "summary" not in theirs
+    paged = c.get(f"/v1/analyses/{_stored_job(c, caller='uc2', person=None)}/requirements", headers=H(env, "uc2"))
+    assert paged.status_code == 200 and paged.json()["total"] == 120          # machine callers can page too

@@ -5,6 +5,9 @@
     POST /v1/analyses                   service     start a job (202 + job_id); Idempotency-Key honoured
     GET  /v1/analyses/{job_id}          its caller  state, cost, and the result with its AI disclosure when done
     POST /v1/analyses/{job_id}/cancel   its caller  queued: cancelled now; running: stops before its next call
+    GET  /v1/analyses/{job_id}/requirements[/{local_id}] | /activities | /flags | /sections
+                                        its caller  a finished result in pages of 50 ({total, page, size, items}),
+                                                    one requirement with its source text, flags, section status
     POST /v1/feedback                   client      a client's corrections; the client comes from the key
     GET  /v1/feedback                   reviewer    the review queue (storage on)
     POST /v1/feedback/{id}/review       reviewer    accept / reject, scope client / general; the reviewer is the key
@@ -13,6 +16,7 @@
 A `gateway` key's request must name the signed-in person (api.user_header, X-User by default; department and roles
 headers too); no other key's request may. People may start, read and cancel their own analyses when one of their
 roles is in api.analysis_roles, and nothing else yet. Jobs and audit entries record the person beside the key.
+A person's GET /v1/analyses/{job_id} gives summary counts, not the full lists (those come from the paged reads).
 
 Run: venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015 (behind a TLS proxy)."""
 import base64
@@ -28,7 +32,7 @@ import time
 from dataclasses import replace
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -144,6 +148,24 @@ def _disclosure(result: dict) -> dict:
                                                        if r.get("needs_manual_review")),
                            "sections_flagged": len(result.get("flagged_sections") or []),
                            "failed_steps": len(result.get("failed") or [])}}
+
+
+PAGE, MAX_PAGE = 50, 200                             # rows a page, as UC-108's item lists
+
+
+def _summary(result: dict) -> dict:
+    """Counts for a person's job view: the lists themselves come from the paged reads."""
+    requirements = result.get("requirements") or []
+    return {"requirements": len(requirements),
+            "by_disposition": dict(collections.Counter(r.get("disposition") for r in requirements)),
+            "activities_needed": sum(1 for a in result.get("activities") or [] if a.get("activity_needed")),
+            "needs_review": sum(1 for r in requirements if r.get("needs_manual_review")),
+            "flagged_sections": len(result.get("flagged_sections") or []),
+            "failed": len(result.get("failed") or [])}
+
+
+def _page(rows: list, page: int, size: int) -> dict:
+    return {"total": len(rows), "page": page, "size": size, "items": rows[(page - 1) * size: page * size]}
 
 
 class _RateLimit:
@@ -351,15 +373,94 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
             result = store.result(job_id)
             if result is None:
                 if who.person:                                 # a person's result is only ever deleted by age
-                    days = s["result_days"]
-                    raise HTTPException(410, f"the result was deleted {days:g} days after the analysis finished; "
-                                             f"run it again")
+                    raise HTTPException(410, gone(who))
                 out["result"] = None
                 out["note"] = "the result has been deleted (collected, or past its retention); run the job again"
             else:
-                out["result"], out["disclosure"] = result, _disclosure(result)
+                if who.person:                                 # people page through the lists (below)
+                    out["summary"] = _summary(result)
+                else:
+                    out["result"] = result
+                out["disclosure"] = _disclosure(result)
                 store.mark_collected(job_id)
         return out
+
+    def gone(who: Caller) -> str:
+        if who.person:
+            return f"the result was deleted {s['result_days']:g} days after the analysis finished; run it again"
+        return "the result has been deleted (collected, or past its retention); run the job again"
+
+    def finished(job_id: str, who: Caller, request: Request) -> dict:
+        """The stored result of the caller's own finished job: 409 before it's done, 410 once deleted."""
+        purge()
+        job = own_job(job_id, who, request)
+        if job["state"] != "done":
+            raise HTTPException(409, f"the analysis is {job['state']}: there is no result to read")
+        result = store.result(job_id)
+        if result is None:
+            raise HTTPException(410, gone(who))
+        store.mark_collected(job_id)
+        return result
+
+    def activities_by_requirement(result: dict) -> dict:
+        return {a.get("requirement_local_id"): a for a in result.get("activities") or []}
+
+    @app.get("/v1/analyses/{job_id}/requirements")
+    def list_requirements(job_id: str, request: Request, page: int = Query(1, ge=1),
+                          size: int = Query(PAGE, ge=1, le=MAX_PAGE), q: Optional[str] = Query(None, max_length=200),
+                          disposition: Optional[str] = None, type: Optional[str] = None,
+                          review: Optional[bool] = None, document: Optional[str] = None,
+                          who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        activity = activities_by_requirement(result)
+        needle = (q or "").strip().lower()
+        rows = []
+        for r in result.get("requirements") or []:
+            if (disposition and r.get("disposition") != disposition) or (type and r.get("requirement_type") != type):
+                continue
+            if document and r.get("source_document") != document:
+                continue
+            if review is not None and bool(r.get("needs_manual_review")) != review:
+                continue
+            if needle and not any(needle in str(r.get(k) or "").lower() for k in ("title", "description", "quote")):
+                continue
+            a = activity.get(r.get("requirement_local_id"))
+            rows.append({**r, "activity": {k: a.get(k) for k in ("activity_needed", "title", "priority")}
+                         if a else None})
+        return _page(rows, page, size)
+
+    @app.get("/v1/analyses/{job_id}/requirements/{local_id}")
+    def get_requirement(job_id: str, local_id: str, request: Request, who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        found = next((r for r in result.get("requirements") or [] if r.get("requirement_local_id") == local_id), None)
+        if found is None:
+            raise HTTPException(404, "no such requirement")
+        chunk = found.get("chunk_id")
+        return {**found, "activity": activities_by_requirement(result).get(local_id),
+                "source_text": (result.get("chunk_texts") or {}).get(str(chunk)) if chunk is not None else None}
+
+    @app.get("/v1/analyses/{job_id}/activities")
+    def list_activities(job_id: str, request: Request, page: int = Query(1, ge=1),
+                        size: int = Query(PAGE, ge=1, le=MAX_PAGE), needed: bool = True,
+                        priority: Optional[str] = None, frequency_type: Optional[str] = None,
+                        department: Optional[str] = None, who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        rows = [a for a in result.get("activities") or []
+                if bool(a.get("activity_needed")) == needed
+                and (not priority or a.get("priority") == priority)
+                and (not frequency_type or a.get("frequency_type") == frequency_type)
+                and (not department or a.get("suggested_department") == department)]
+        return _page(rows, page, size)
+
+    @app.get("/v1/analyses/{job_id}/flags")
+    def get_flags(job_id: str, request: Request, who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        return {k: result.get(k) for k in ("flagged_sections", "failed", "selection", "gap_check", "review")}
+
+    @app.get("/v1/analyses/{job_id}/sections")
+    def get_sections(job_id: str, request: Request, who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        return {k: result.get(k) for k in ("sections", "reading")}
 
     @app.post("/v1/analyses/{job_id}/cancel")
     def cancel_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
