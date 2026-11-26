@@ -1,7 +1,7 @@
 """The job file: one local SQLite file (part of Python; created on first start, nothing to set up) holding a row per
 job and each key's spend per day. It never holds the documents: a job cut off by a restart is marked interrupted
-and the caller sends it again. Results contain document text, so they are deleted after `result_days`, or
-`collected_grace_minutes` after first collected.
+and the caller sends it again. Results contain document text, so they are deleted after `result_days`, or for a
+machine caller's job `collected_grace_minutes` after first collected.
 
 Serves one service process. Several copies behind a load balancer need a shared store with the same methods."""
 import json
@@ -161,13 +161,15 @@ class JobStore:
                                     "WHERE state IN ('queued', 'running')", (now(),)).rowcount
 
     def purge(self, result_days: float, grace_minutes: float) -> int:
-        """Deletes stored results past their time (the job rows stay, without the result)."""
+        """Deletes stored results past their time (the job rows stay, without the result): every result after
+        `result_days`; a machine caller's also `grace_minutes` after first collected. A person's job (submitted_by)
+        keeps its result for the whole period, however often it's read."""
         old = (datetime.now(timezone.utc) - timedelta(days=result_days)).isoformat(timespec="seconds")
         collected = (datetime.now(timezone.utc) - timedelta(minutes=grace_minutes)).isoformat(timespec="seconds")
         with self._lock:
             return self._db.execute("UPDATE jobs SET result = NULL WHERE result IS NOT NULL AND "
-                                    "(finished_at < ? OR (collected_at IS NOT NULL AND collected_at < ?))",
-                                    (old, collected)).rowcount
+                                    "(finished_at < ? OR (submitted_by IS NULL AND collected_at IS NOT NULL "
+                                    "AND collected_at < ?))", (old, collected)).rowcount
 
     # ---- spend ------------------------------------------------------------------------------------------------ #
     def add_call(self, job_id: str, caller: str, cost: float) -> None:

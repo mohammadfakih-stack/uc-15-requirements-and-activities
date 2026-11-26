@@ -409,8 +409,9 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   person; the daily cost cap stays per key, so it covers all of a gateway's people together.
 - **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
   holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
-  `interrupted`; send it again. Results are deleted 60 minutes after first collected, or after 7 days. One service
-  process only.
+  `interrupted`; send it again. Results are deleted 7 days after the job finished (`result_days`); a machine
+  caller's also 60 minutes after first collected. A person's result is kept for the whole 7 days however often it's
+  read, and past them reading it answers `410`. One service process only.
 - **Checks before every model call** (nothing is sent for a call they stop): the kill switch, cancel, the cost
   caps per job and per key per day, and for `client_document: true`, a local model only (a hosted host stops
   the job with `stopped`).

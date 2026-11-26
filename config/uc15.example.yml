@@ -65,8 +65,8 @@ reader:
 #   cost_cap_per_job_usd: 2.0          # a job stops before the call that would start past this
 #   daily_cap_per_key_usd: 10.0        # per key per UTC day (a gateway key: all its people together)
 #   requests_per_minute: 60            # per key; per person on a gateway key
-#   result_days: 7                     # finished results are deleted after this ...
-#   collected_grace_minutes: 60        # ... or this long after first collected
+#   result_days: 7                     # finished results are deleted after this (a person's: 410 after it) ...
+#   collected_grace_minutes: 60        # ... or a machine caller's this long after first collected
 #   # a gateway key's requests must name the signed-in person in these headers; no other key's may
 #   user_header: X-User
 #   department_header: X-Department

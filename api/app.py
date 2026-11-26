@@ -350,6 +350,10 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         if job["state"] == "done":
             result = store.result(job_id)
             if result is None:
+                if who.person:                                 # a person's result is only ever deleted by age
+                    days = s["result_days"]
+                    raise HTTPException(410, f"the result was deleted {days:g} days after the analysis finished; "
+                                             f"run it again")
                 out["result"] = None
                 out["note"] = "the result has been deleted (collected, or past its retention); run the job again"
             else:

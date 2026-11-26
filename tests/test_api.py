@@ -435,3 +435,50 @@ def test_a_job_file_from_before_people_gains_the_submitted_by_column(tmp_path):
     indexes = {r["name"] for r in store._q("PRAGMA index_list(jobs)")}
     assert "jobs_idempotency_person" in indexes and "jobs_idempotency" not in indexes
 
+
+
+# ----------------------------------------------------------------------- a person's result is kept (A4 retention) --
+def _backdate(c, job_id, column, **ago):
+    from datetime import datetime, timedelta, timezone
+    at = (datetime.now(timezone.utc) - timedelta(**ago)).isoformat(timespec="seconds")
+    c.app.state.store._q(f"UPDATE jobs SET {column} = ? WHERE job_id = ?", (at, job_id))
+
+
+def test_a_persons_result_is_kept_however_often_it_is_read(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
+    assert wait_as(c, P(env, "ali"), job["job_id"])["result"]                   # read once: collected
+    _backdate(c, job["job_id"], "collected_at", hours=2)                         # well past the 60 minutes
+    again = c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "ali"))
+    assert again.status_code == 200 and again.json()["result"]
+
+
+def test_a_machine_callers_result_still_goes_an_hour_after_it_is_read(env):
+    c = env["make"]()
+    job = c.post("/v1/analyses", json=DOC, headers=H(env, "uc2")).json()
+    assert wait(c, env, job["job_id"])["result"]
+    _backdate(c, job["job_id"], "collected_at", hours=2)
+    body = c.get(f"/v1/analyses/{job['job_id']}", headers=H(env, "uc2")).json()
+    assert body["result"] is None and "run the job again" in body["note"]       # as before: 200 and a note
+
+
+def test_a_persons_result_past_its_days_answers_410(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
+    wait_as(c, P(env, "ali"), job["job_id"])
+    _backdate(c, job["job_id"], "finished_at", days=8)
+    r = c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "ali"))
+    assert r.status_code == 410
+    assert r.json()["error"] == "the result was deleted 7 days after the analysis finished; run it again"
+
+
+def test_a_persons_job_without_a_result_is_not_410(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    GATE["event"] = threading.Event()
+    held = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()       # holds the one job slot
+    queued = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
+    assert c.post(f"/v1/analyses/{queued['job_id']}/cancel", headers=P(env, "ali")).json()["state"] == "cancelled"
+    GATE["event"].set()
+    wait_as(c, P(env, "ali"), held["job_id"])
+    r = c.get(f"/v1/analyses/{queued['job_id']}", headers=P(env, "ali"))
+    assert r.status_code == 200 and r.json()["state"] == "cancelled" and "result" not in r.json()
