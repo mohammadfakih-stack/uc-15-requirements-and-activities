@@ -202,6 +202,9 @@ def outline_for(doc: dict, regulator: str = "", settings: Optional[dict] = None)
             except ReaderUnavailable as e:
                 why.append(str(e)[:200])
                 logger.warning(f"'{label}': {why[-1]}; using its {'HTML' if doc.get('html') else 'text'}")
+    if why and not (doc.get("html") or "").strip() and not (doc.get("text") or "").strip():
+        # a file alone (A10): with nothing to fall back on, an unread file must stop the run, not give nothing
+        raise ValueError(f"'{label}': its file couldn't be read ({'; '.join(why)}) and it has no text to use instead")
     if (doc.get("html") or "").strip():
         result = ol.from_html(label, doc["html"], regulator)
     else:

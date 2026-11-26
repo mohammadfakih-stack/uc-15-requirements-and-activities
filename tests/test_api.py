@@ -853,3 +853,126 @@ def test_export_is_audited_and_follows_the_read_rules(env):
     _backdate(c, job, "finished_at", days=8)
     assert _export(c, env, job).status_code == 410
     assert len(audit_entries(env, "result_exported")) == 1                              # refusals aren't exports
+
+
+# ------------------------------------------------------------- uploads, and files checked first (A10 A and B) --
+def _pdf(text="Article 1. The bank shall report every breach.", password=None):
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), text)
+    if password:
+        return doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw=password, owner_pw=password + "!")
+    return doc.tobytes()
+
+
+def _docx(parts):
+    import io
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return out.getvalue()
+
+
+@pytest.fixture
+def reader(monkeypatch):
+    """A stand-in for the document reader (docling isn't loaded in tests): every file reads as TEXT."""
+    from processor import outline as ol
+    from processor import reader_settings, sections
+    read = []
+
+    def from_file(label, file, file_type, use_docling=True):
+        read.append((label, file_type, bytes(file[:5])))
+        return ol.from_text(label, TEXT, "")
+    monkeypatch.setattr(sections, "from_file", from_file)
+    monkeypatch.setattr(reader_settings, "load", lambda *a, **k: dict(reader_settings.DEFAULTS, enabled=True))
+    return read
+
+
+def test_a_pdf_uploaded_as_a_form_runs_without_any_text(env, reader):
+    c = env["make"](analysis_roles=[ANALYST])
+    r = c.post("/v1/analyses/upload", headers=P(env, "ali"),
+               files=[("files", ("AML circular.pdf", _pdf(), "application/pdf"))],
+               data={"request": json.dumps({"document_title": "AML circular", "regulator": "SBP",
+                                            "layers": "requirements"})})
+    assert r.status_code == 202, r.text
+    job = r.json()
+    assert (job["title"], job["regulator"], job["kind"], job["submitted_by"]) == ("AML circular", "SBP",
+                                                                                 "requirements", "ali")
+    done = wait_as(c, P(env, "ali"), job["job_id"])
+    assert done["state"] == "done" and done["summary"]["requirements"] > 0
+    assert reader == [("AML circular.pdf", "pdf", b"%PDF-")]                          # read from the file
+    first = c.get(f"/v1/analyses/{job['job_id']}/requirements", headers=P(env, "ali")).json()["items"][0]
+    assert first["source_document"] == "AML circular.pdf"
+    assert audit_entries(env, "job_submitted")[-1]["person"] == "ali"
+
+
+def test_an_upload_passes_previous_files_and_the_json_endpoint_takes_a_file_alone(env, reader):
+    import base64 as b64
+    c = env["make"]()
+    r = c.post("/v1/analyses/upload", headers=H(env, "uc2"),
+               files=[("files", ("v2.pdf", _pdf(), "application/pdf")),
+                      ("previous_files", ("v1.pdf", _pdf("Article 1. Old text."), "application/pdf"))])
+    assert r.status_code == 202, r.text
+    wait(c, env, r.json()["job_id"])
+    assert {label for label, _, _ in reader} == {"v2.pdf", "v1.pdf"}
+    alone = {"documents": [{"source_document": "main_body", "file_name": "act.pdf",
+                            "file_base64": b64.b64encode(_pdf()).decode()}]}
+    r = c.post("/v1/analyses", json=alone, headers=H(env, "uc2"))
+    assert r.status_code == 202, r.text
+    assert wait(c, env, r.json()["job_id"])["state"] == "done"
+
+
+def test_an_upload_refuses_bad_forms_before_anything_runs(env, reader):
+    c = env["make"](max_file_bytes=50_000, max_documents=2)
+    pdf = ("a.pdf", _pdf(), "application/pdf")
+
+    def send(files, data=None):
+        return c.post("/v1/analyses/upload", headers=H(env, "uc2"), files=files, data=data or {})
+    assert send([("files", pdf)], {"request": "{not json"}).status_code == 422
+    assert send([("files", pdf)], {"request": '{"documents": []}'}).json()["error"] == (
+        "send the documents as files, not inside request")
+    assert send([("files", pdf)], {"request": '{"colour": "red"}'}).json()["problems"][0]["where"] == "colour"
+    assert send([("files", pdf), ("files", pdf)]).json()["error"] == "files: two files are named 'a.pdf'"
+    assert send([("files", ("big.pdf", b"%PDF-" + b"0" * 60_000, "application/pdf"))]).status_code == 413
+    three = [("files", (f"{i}.pdf", _pdf(), "application/pdf")) for i in range(3)]
+    assert send(three).status_code == 413                                              # over max_documents
+    assert c.post("/v1/analyses/upload", headers=H(env, "uc2")).status_code == 422     # no files at all
+    assert c.post("/v1/analyses/upload", headers=H(env, "bank-a"), files=[("files", pdf)]).status_code == 403
+    assert reader == [] and SENT == []                                                 # nothing read or sent
+
+
+@pytest.mark.parametrize("name,data,message", [
+    ("locked.pdf", "locked", "locked.pdf is password-protected; upload it without the password"),
+    ("broken.pdf", b"%PDF-1.7\n" + b"x" * 200, "broken.pdf is a damaged PDF that can't be opened"),
+    ("page.html", b"<html><body>Article 1</body></html>", "page.html: only PDF and Word (.docx) files"),
+    ("notword.docx", "notword", "notword.docx is not a Word document (no word/document.xml)"),
+    ("bomb.docx", "bomb", "bomb.docx unpacks to 60 MB; that is not a normal Word file"),
+])
+def test_each_file_is_checked_before_anything_reads_it(env, reader, name, data, message):
+    if data == "locked":
+        data = _pdf(password="secret")
+    elif data == "notword":
+        data = _docx({"content.xml": "<x/>"})
+    elif data == "bomb":
+        data = _docx({"word/document.xml": b"0" * (60 * 1024 * 1024)})                   # ~60 KB packed
+    c = env["make"]()
+    r = c.post("/v1/analyses/upload", headers=H(env, "uc2"), files=[("files", (name, data, "application/pdf"))])
+    assert (r.status_code, r.json()["error"]) == (422, message)
+    assert reader == [] and SENT == []
+    assert c.get("/v1/analyses", headers=H(env, "uc2")).json()["analyses"] == []         # no job was made
+
+
+def test_a_file_the_reader_cant_read_fails_the_job_instead_of_finding_nothing(env, monkeypatch):
+    from processor import reader_settings, sections
+
+    def unavailable(*_a, **_k):
+        raise sections.ReaderUnavailable("the reader isn't installed")
+    monkeypatch.setattr(sections, "from_file", unavailable)
+    monkeypatch.setattr(reader_settings, "load", lambda *a, **k: dict(reader_settings.DEFAULTS, enabled=True))
+    c = env["make"]()
+    job = c.post("/v1/analyses/upload", headers=H(env, "uc2"),
+                 files=[("files", ("act.pdf", _pdf(), "application/pdf"))]).json()
+    done = wait(c, env, job["job_id"])
+    assert done["state"] == "failed" and "couldn't be read" in done["error"] and SENT == []

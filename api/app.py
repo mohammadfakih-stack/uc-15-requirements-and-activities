@@ -3,6 +3,8 @@
     GET  /v1/health                     anyone      up, and whether the kill switch is on
     GET  /v1/about                      any key     prompt versions, catalogue models, the default model
     POST /v1/analyses                   service     start a job (202 + job_id); Idempotency-Key honoured
+    POST /v1/analyses/upload            service     the same from a form: PDF / Word files (`files`, optional
+                                                    `previous_files`) and the other fields as JSON (`request`)
     GET  /v1/analyses?archived=         service     the caller's own analyses, one row per regulation with its
                                                     earlier versions (not paged; results are kept for days)
     GET  /v1/analyses/activity          service     the caller's analyses that ended in the last 7 days, at most 30
@@ -38,13 +40,15 @@ import time
 from dataclasses import replace
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 
 import uc15
 from api import export as exports
+from api import upload_guard
 from api import settings as api_settings
 from api.audit import AuditLog
 from api.jobs import JobStore, now as _now
@@ -75,8 +79,8 @@ class Document(_Strict):
 
     @model_validator(mode="after")
     def _has_text(self):
-        if not self.text.strip() and not self.sections:
-            raise ValueError("a document needs text (or sections)")
+        if not self.text.strip() and not self.sections and not self.file_base64:
+            raise ValueError("a document needs text, sections or a file")
         return self
 
 
@@ -130,6 +134,10 @@ def _library_documents(docs: List[Document], s: dict) -> List[dict]:
                 raise HTTPException(400, f"{d.source_document}: file_base64 is not valid base64")
             if len(data) > s["max_file_bytes"]:
                 raise HTTPException(413, f"{d.source_document}: file over {s['max_file_bytes']} bytes")
+            try:                                       # checked before anything reads it (api/upload_guard.py)
+                upload_guard.check(data, d.file_name or "", d.source_document)
+            except ValueError as e:
+                raise HTTPException(422, str(e))
             doc["file"] = data
             if d.file_name:
                 doc["file_name"] = d.file_name
@@ -354,6 +362,48 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
     @app.post("/v1/analyses", status_code=202)
     def start_analysis(body: AnalysisRequest, request: Request, who: Caller = Depends(role("service")),
                        idempotency_key: Optional[str] = Header(None, max_length=200)):
+        return start(body, request, who, idempotency_key)
+
+    @app.post("/v1/analyses/upload", status_code=202)
+    async def upload_analysis(request: Request, files: List[UploadFile] = File(...),
+                              previous_files: List[UploadFile] = File(default=[]),
+                              fields: Optional[str] = Form(None, alias="request"),
+                              who: Caller = Depends(role("service")),
+                              idempotency_key: Optional[str] = Header(None, max_length=200)):
+        """The JSON endpoint's analysis from a form: each file is one document, labelled with its file name; the
+        other fields come as JSON in `request`. Runs exactly the JSON path (same limits, checks, job and audit)."""
+        try:
+            extra = json.loads(fields) if fields else {}
+        except ValueError:
+            raise HTTPException(422, "request must be JSON")
+        if not isinstance(extra, dict):
+            raise HTTPException(422, "request must be a JSON object")
+        if {"documents", "previous_documents"} & set(extra):
+            raise HTTPException(422, "send the documents as files, not inside request")
+
+        async def documents(parts: List[UploadFile], field: str) -> List[dict]:
+            out, names = [], set()
+            for part in parts:
+                name = (part.filename or "").strip() or f"{field}-{len(out) + 1}"
+                if name in names:
+                    raise HTTPException(422, f"{field}: two files are named {name!r}")
+                names.add(name)
+                data = await part.read(s["max_file_bytes"] + 1)
+                if len(data) > s["max_file_bytes"]:
+                    raise HTTPException(413, f"{name}: file over {s['max_file_bytes']} bytes")
+                out.append({"source_document": name, "file_name": name,
+                            "file_base64": base64.b64encode(data).decode("ascii")})
+            return out
+        try:
+            body = AnalysisRequest.model_validate(
+                {**extra, "documents": await documents(files, "files"),
+                 **({"previous_documents": await documents(previous_files, "previous_files")}
+                    if previous_files else {})})
+        except ValidationError as e:
+            raise RequestValidationError(e.errors())
+        return await run_in_threadpool(start, body, request, who, idempotency_key)
+
+    def start(body: AnalysisRequest, request: Request, who: Caller, idempotency_key: Optional[str]) -> dict:
         purge()
         if store.paused():
             raise HTTPException(503, "the service is paused")

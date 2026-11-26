@@ -1013,6 +1013,7 @@ class RequirementAnalyzer:
             previous_documents = normalize_documents(previous_documents)
         if not any((d.get("text") or "").strip()
                    or any((s.get("text") or "").strip() for s in d.get("sections") or [])    # CHG-008
+                   or d.get("file") is not None                                          # a file alone (A10)
                    for d in documents):
             raise ValueError("no regulation text to analyse: every document is empty")
 

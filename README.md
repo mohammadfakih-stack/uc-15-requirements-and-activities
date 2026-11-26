@@ -390,7 +390,8 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 |---|---|---|
 | `GET /v1/health` | anyone | up; whether paused |
 | `GET /v1/about` | any key | prompt versions, catalogue models, default model |
-| `POST /v1/analyses` | service | start a job: `202` and `job_id`; body = the library's arguments (`documents` with `text`, optionally `file_base64` + `file_name`, `html` or `sections`; never a file path), plus `layers` (`full` / `requirements`), `client_document`; `Idempotency-Key` header honoured. No `model` field: the models come from `config/llm.yml` only, and a request naming one is refused (`422`) |
+| `POST /v1/analyses` | service | start a job: `202` and `job_id`; body = the library's arguments (`documents` with `text`, `file_base64` + `file_name`, `html` or `sections`, a file alone being enough; never a file path), plus `layers` (`full` / `requirements`), `client_document`; `Idempotency-Key` header honoured. No `model` field: the models come from `config/llm.yml` only, and a request naming one is refused (`422`) |
+| `POST /v1/analyses/upload` | service | the same from a form (for a browser): `files` (one or more PDF / Word files, each one document labelled with its file name, names unique), optional `previous_files`, and the other fields as JSON in `request`; no `documents` there. Runs exactly the JSON path |
 | `GET /v1/analyses/{job_id}` | the key that started it | state (`queued`, `running`, `done`, `failed`, `cancelled`, `stopped`, `interrupted`), cost, calls; when done, `result` and `disclosure` |
 | `POST /v1/analyses/{job_id}/cancel` | the key that started it | queued: cancelled now; running: stops before its next model call |
 | `POST /v1/feedback` | client | `record_feedback`; the client and person come from the key, never the body |
@@ -438,7 +439,13 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   the job with `stopped`).
 - **Limits:** documents, characters, file size, request size, findings per request, requests per minute per key;
   one job at a time per regulation (`409`). All in `config/uc15.yml`'s `api:` section
-  (`config/uc15.example.yml`).
+  (`config/uc15.example.yml`). A gateway in front of the API must allow requests of `max_body_bytes` (80 MB):
+  a 25 MB file sent as base64 JSON is about 34 MB.
+- **Every file is checked before anything reads it** (`api/upload_guard.py`, UC-108's limits), through either
+  endpoint: a PDF must open, not be password-protected and have 1 to 2,000 pages; a Word file must be a real
+  `.docx` that doesn't unpack to an unreasonable size; anything else is refused. `422` with a plain message, and
+  no job. A document sent as a file alone whose file the reader can't read fails its job, rather than finishing
+  with nothing found.
 - **Audit log** (`api_data/audit.jsonl`): every job, model call (model, host, tokens, cost, fingerprints), cancel,
   feedback and review decision, and every attempt to reach another caller's job, with the caller and request ID; each line carries the previous line's hash.
   `python -m api.audit verify` finds an edited line. Never document text, findings or comments.
