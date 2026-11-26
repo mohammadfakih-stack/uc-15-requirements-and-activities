@@ -31,7 +31,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
-from processor import failures
+from processor import failures, progress
 from processor.output_check import Check, add_reasons, boolean, parse_json, reply_list
 from processor.prompt_fence import Fence
 from processor.llm_client import StepClients, TruncatedResponseError, StructuralLLMError, RunStopped
@@ -73,6 +73,8 @@ _SYSTEM_PROMPT = (
 class ActivityAnalyzer:
     """Designs activities against already-extracted, already-classified
     requirements, grouped by the source chunk each one came from."""
+
+    on_progress = None       # (step, done, total) -> None; processor/progress.py (the API service)
 
     def __init__(self, model=None, max_workers: int = 4,
                  deterministic: Optional[bool] = None):
@@ -146,8 +148,9 @@ class ActivityAnalyzer:
         why: Dict[str, tuple] = {}   # requirement id -> (reason, attempts) of a failed call
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             results = list(pool.map(
-                lambda item: self._run_group(item[0], chunk_texts.get(item[0], ""), item[1],
-                                             item[1][0].get("language") or language, why),
+                progress.counting(self.on_progress, "activities", len(groups),
+                                  lambda item: self._run_group(item[0], chunk_texts.get(item[0], ""), item[1],
+                                                               item[1][0].get("language") or language, why)),
                 groups.items()))
 
         merged = [row for group_rows in results for row in group_rows]

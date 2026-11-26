@@ -25,7 +25,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
-from processor import chunker, cleaning, failures, llm_config, prompts
+from processor import chunker, cleaning, failures, llm_config, progress, prompts
 from processor.documents import normalize as normalize_documents
 from processor.sections import outline_for
 from processor.output_check import Check, add_reasons, boolean, parse_json, reply_list
@@ -913,6 +913,8 @@ class RequirementAnalyzer:
     """Extracts requirements from regulation text, then classifies each one
     against a RequirementType taxonomy supplied by the caller."""
 
+    on_progress = None       # (step, done, total) -> None; processor/progress.py (the API service)
+
     def __init__(self, model=None, max_workers: int = 4,
                  deterministic: Optional[bool] = None, reviewer: Optional[str] = None,
                  examples: Optional[Dict[str, List[dict]]] = None):
@@ -1182,6 +1184,7 @@ class RequirementAnalyzer:
         Every requirement carries both chunk_id and source_document -- the
         latter is what lets a citation resolve back to the exact file it
         came from."""
+        progress.report(self.on_progress, "reading")
         chunk_texts: Dict[int, str] = {}
         headings: Dict[int, List[Tuple[int, str]]] = {}
         chunk_jobs = []  # (chunk_id, chunk_text, source_document, section language ISO, location)
@@ -1263,6 +1266,7 @@ class RequirementAnalyzer:
         def extract(job):
             return self._extract_section(job[1], job[3], document_title, regulator,
                                          reference, publication_date, location=job[4])
+        extract = progress.counting(self.on_progress, "extraction", len(chunk_jobs), extract)
 
         if len(chunk_jobs) == 1:
             results = [extract(chunk_jobs[0])]
@@ -1457,8 +1461,9 @@ class RequirementAnalyzer:
             return
         asked = sum(len(v) for v in by_chunk.values())
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            list(pool.map(lambda item: self._quote_shard(item[0], chunk_texts.get(item[0], ""),
-                                                         item[1]),
+            list(pool.map(progress.counting(self.on_progress, "quotes", len(by_chunk),
+                                            lambda item: self._quote_shard(item[0], chunk_texts.get(item[0], ""),
+                                                                           item[1])),
                           by_chunk.items()))
         found = sum(1 for reqs in by_chunk.values() for r in reqs if r["quote_verified"])
         logger.info(f"Quote asked for again: {asked} requirement(s) in {len(by_chunk)} "
@@ -1534,7 +1539,9 @@ Schema: {{"q":[{{"i":"","q":""}}]}}
         self._gap["sections"] = len({job[0] for job in jobs})
         self._gap["asked"] = sum(len(job[2]) for job in jobs)
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            found = [r for rows in pool.map(lambda job: self._gap_shard(*job), jobs) for r in rows]
+            found = [r for rows in pool.map(progress.counting(self.on_progress, "gap check", len(jobs),
+                                                              lambda job: self._gap_shard(*job)), jobs)
+                     for r in rows]
         self._gap["added"] = len(found)
         logger.info(f"Gap check: {self._gap['asked']} 'shall/must' sentence(s) with no requirement in "
                     f"{self._gap['sections']} section(s); {len(found)} requirement(s) added, "
@@ -1657,7 +1664,10 @@ Schema: {{"g":[{{"i":"","r":true,"t":"","s":"","a":"","n":"","c":"","x":[],"p":"
         self._review["sections"] = len(jobs)
         self._review["shown"] = sum(len(rows) for _, _, rows in jobs)
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            found = [r for rows in pool.map(lambda job: self._review_shard(*job, requirement_types), jobs)
+            found = [r for rows in pool.map(progress.counting(self.on_progress, "reviewer", len(jobs),
+                                                              lambda job: self._review_shard(*job,
+                                                                                             requirement_types)),
+                                            jobs)
                      for r in rows]
         added = []
         if found:
@@ -1861,7 +1871,8 @@ Schema: {{"f":[{{"k":"missed","t":"","s":"","a":"","n":"","c":"","x":[],"p":"","
         why: Dict[str, Tuple[str, int]] = {}   # requirement id -> (reason, attempts) of a failed call
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             results = list(pool.map(
-                lambda b: self._classification_shard(b[0], requirement_types, b[1], why=why),
+                progress.counting(self.on_progress, "classification", len(batches),
+                                  lambda b: self._classification_shard(b[0], requirement_types, b[1], why=why)),
                 batches))
         deltas = [d for batch_deltas in results for d in batch_deltas]
 
@@ -2023,7 +2034,9 @@ Schema: {{"f":[{{"k":"missed","t":"","s":"","a":"","n":"","c":"","x":[],"p":"","
                    for i in range(0, len(compact_pairs), _DUP_BATCH_PAIRS)]
         why: List[Tuple[str, int]] = []   # (reason, attempts) of each failed call
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            results = list(pool.map(lambda b: self._dup_check_shard(b, language, why=why), batches))
+            results = list(pool.map(progress.counting(self.on_progress, "duplicates", len(batches),
+                                                      lambda b: self._dup_check_shard(b, language, why=why)),
+                                    batches))
         # A usable verdict names two ids as text and says true or false (CHG-014).
         pairs = [v for verdicts in results for v in verdicts
                  if isinstance(v, dict) and isinstance(v.get("a"), str)

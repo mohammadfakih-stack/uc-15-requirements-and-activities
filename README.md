@@ -413,6 +413,11 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   as `{total, page, size, items}`, 50 a page by default and at most 200. `409` before the job is done, `410` once
   its result is deleted. A person's `GET /v1/analyses/{id}` gives summary counts instead of the full result; a
   machine caller's still gives the whole result.
+- **Progress:** every job view carries `progress: {step, of, name, done, total}` (null until the job starts) and
+  `steps`, the names of its steps: reading, extraction, quotes, gap check, classification, reviewer, duplicates,
+  activities, saving (a requirements-only job stops after duplicates, so 7). `done` and `total` count the step's
+  sections or batches. After a job ends it shows the last step reached. The library reports it through an
+  optional `on_progress(step, done, total)` hook (`processor/progress.py`); without the hook nothing changes.
 - **Listing analyses:** `GET /v1/analyses?archived=` lists the caller's own analyses, one row per regulation with
   its earlier versions under `versions`, newest first, each marked `result: available` or `deleted` (job rows
   outlive their results). Not paged. `GET /v1/analyses/activity` gives those that ended in the last 7 days, at most

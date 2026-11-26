@@ -59,7 +59,10 @@ class Runner:
                              finish_reason=u.get("finish_reason"), input_sha256=u.get("input_sha256"),
                              output_sha256=u.get("output_sha256"))
 
-        return {"before_call": before_call, "on_usage": on_usage}
+        def on_progress(step: str, done: int, total: int) -> None:
+            store.set_progress(job_id, step, done, total)
+
+        return {"before_call": before_call, "on_usage": on_usage, "on_progress": on_progress}
 
     def _run(self, job_id, caller, request_id, work, regulation_id, client_document) -> None:
         tag = f"[caller={caller.name}{'/' + caller.user if caller.user else ''} request={request_id} job={job_id}]"

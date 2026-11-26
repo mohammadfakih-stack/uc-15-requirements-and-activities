@@ -430,6 +430,7 @@ def test_a_job_file_from_before_people_gains_the_submitted_by_column(tmp_path):
     old.close()
     store = JobStore(str(tmp_path))
     assert store.get("j1")["submitted_by"] is None and store.get("j1")["title"] is None   # later columns added
+    assert store.get("j1")["step"] is None and store.public(store.get("j1"))["progress"] is None
     job, created = store.create("uc2", "full", "x", "k1", None, "r1")
     assert job["job_id"] == "j1" and not created                               # the old key still finds its job
     indexes = {r["name"] for r in store._q("PRAGMA index_list(jobs)")}
@@ -688,3 +689,54 @@ def test_a_new_analysis_carries_its_title_into_the_list(env):
     wait_as(c, P(env, "ali"), job["job_id"])
     row = c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"][0]
     assert (row["title"], row["state"], row["result"]) == ("Probe", "done", "available")
+
+
+# ------------------------------------------------------------------------------- progress while running (A5) --
+def test_the_library_reports_its_steps_in_order_and_changes_nothing_else(env):
+    from processor.progress import STEPS
+    seen = []
+    docs = [{"source_document": "main_body", "text": TEXT}]
+    watched = uc15.analyze(docs, document_title="Probe", hooks={"on_progress": lambda *a: seen.append(a)})
+    steps = list(dict.fromkeys(step for step, _, _ in seen))
+    assert steps[0] == "reading" and {"extraction", "classification", "activities"} <= set(steps)
+    assert steps == [s for s in STEPS if s in steps]                             # in the documented order
+    for step in steps[1:]:
+        last = [(d, t) for s, d, t in seen if s == step][-1]
+        assert last[0] == last[1] and last[1] > 0, step                          # each step's items all done
+    plain = uc15.analyze(docs, document_title="Probe")
+    assert [r["description"] for r in plain["requirements"]] == [r["description"] for r in watched["requirements"]]
+    assert plain["status"] == watched["status"]
+
+
+def test_a_failing_progress_hook_never_stops_the_analysis():
+    from processor import progress
+
+    def broken(*_):
+        raise RuntimeError("no")
+    progress.report(broken, "extraction", 1, 2)                                  # logged, not raised
+    assert progress.counting(broken, "extraction", 1, lambda x: x * 2)(21) == 42
+
+
+def test_a_running_job_shows_its_step_and_counts(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    GATE["event"] = threading.Event()                                            # holds the first model call
+    job = c.post("/v1/analyses", json=DOC, headers=P(env, "ali")).json()
+    end, seen = time.time() + 10, None
+    while time.time() < end:
+        seen = c.get(f"/v1/analyses/{job['job_id']}", headers=P(env, "ali")).json()["progress"]
+        if seen and seen["name"] == "extraction":
+            break
+        time.sleep(0.02)
+    GATE["event"].set()
+    assert seen["step"] == 2 and seen["of"] == 9 and seen["done"] == 0 and seen["total"] >= 1
+    done = wait_as(c, P(env, "ali"), job["job_id"])
+    assert done["progress"]["name"] == "activities" and done["progress"]["done"] == done["progress"]["total"]
+    assert done["steps"][0] == "reading" and len(done["steps"]) == 9
+
+
+def test_a_requirements_only_job_has_seven_steps(env):
+    c = env["make"]()
+    job = c.post("/v1/analyses", json=dict(DOC, layers="requirements"), headers=H(env, "uc2")).json()
+    assert job["progress"] is None and len(job["steps"]) == 7                    # queued: nothing reported yet
+    body = wait(c, env, job["job_id"])
+    assert body["progress"]["of"] == 7 and body["progress"]["name"] in body["steps"]

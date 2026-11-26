@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional, Protocol
 
-from processor import failures, prompts
+from processor import failures, progress, prompts
 from processor import feedback as fb
 from processor.activity_analyzer import ActivityAnalyzer
 from processor.requirement_analyzer import RequirementAnalyzer
@@ -64,9 +64,12 @@ def save_result(storage: Storage, regulation_id: int, version_id: int, result: d
                 "rolled_back": True}
 
 
-def _hook(client, storage: Optional[Storage], step: str, regulation_id, version_id, hooks: Optional[dict]) -> None:
+def _hook(analyzer, storage: Optional[Storage], step: str, regulation_id, version_id, hooks: Optional[dict]) -> None:
     """The storage's usage recorder and the caller's hooks (the API service): `on_usage` (after each call, with the
-    usage record) and `before_call` (before each call; may raise llm_client.RunStopped)."""
+    usage record), `before_call` (before each call; may raise llm_client.RunStopped) and `on_progress` (step, done,
+    total: processor/progress.py)."""
+    client = analyzer.client
+    analyzer.on_progress = (hooks or {}).get("on_progress")
     recorders = [storage.usage_recorder(step, regulation_id, version_id)] if storage else []
     if hooks and hooks.get("on_usage"):
         recorders.append(hooks["on_usage"])
@@ -138,7 +141,7 @@ def analyze_requirements(documents: List[Dict[str, str]], requirement_types: Opt
         examples = fb.prompt_examples(storage.example_corrections(regulation_id))
     ra = RequirementAnalyzer(model=_model(model, storage), examples=examples)
     stored = None
-    _hook(ra.client, storage, "requirements", regulation_id, version_id, hooks)
+    _hook(ra, storage, "requirements", regulation_id, version_id, hooks)
     if storage:
         if previous_documents is not None and regulation_id is not None:
             prefix = f"REQ-{regulation_id}-"
@@ -160,7 +163,7 @@ def design_activities(requirements: List[dict], chunk_texts: Dict[int, str], *, 
     run's LLM record (models, llm_calls, usage)."""
     _ready(storage)
     aa = ActivityAnalyzer(model=_model(model, storage))
-    _hook(aa.client, storage, "activities", regulation_id, version_id, hooks)
+    _hook(aa, storage, "activities", regulation_id, version_id, hooks)
     activities = aa.design_activities(requirements=requirements, chunk_texts=chunk_texts)
     return {"activities": activities, "status": failures.status(aa.failed),
             "failed": list(aa.failed), "prompt_versions": {"activity-design": prompts.ACTIVITY,
@@ -277,7 +280,10 @@ def analyze(documents: List[Dict[str, str]], requirement_types: Optional[List[st
     if storage:
         # A failed save writes nothing (one transaction) and loses nothing: the result is returned with the
         # failure, and save_result() retries the save without calling a model (CHG-035).
+        on_progress = (hooks or {}).get("on_progress")
+        progress.report(on_progress, "saving", 0, 1)
         result["save"] = save_result(storage, regulation_id, version_id, result, selection=selection or detected)
+        progress.report(on_progress, "saving", 1, 1)
         if result["save"].get("saved") is False:
             result["failed"] = failed + [failures.entry("save", None, "", "", result["save"]["error"], 1)]
             result["status"] = failures.status(result["failed"])

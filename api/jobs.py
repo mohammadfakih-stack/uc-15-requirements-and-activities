@@ -12,6 +12,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from processor.progress import REQUIREMENT_STEPS, STEPS
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -39,7 +41,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     reference TEXT,
     version_id INTEGER,
     archived_at TEXT,
-    archived_by TEXT
+    archived_by TEXT,
+    step TEXT,
+    progress_done INTEGER,
+    progress_total INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_regulation ON jobs (regulation_id, state);
 CREATE TABLE IF NOT EXISTS spend (caller TEXT NOT NULL, day TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0,
@@ -60,7 +65,8 @@ _PUBLIC = ("job_id", "submitted_by", "kind", "state", "title", "regulator", "ref
 
 # columns added after the first release, with their types: _upgrade() adds any an older job file lacks
 _ADDED = {"submitted_by": "TEXT", "title": "TEXT", "regulator": "TEXT", "reference": "TEXT", "version_id": "INTEGER",
-          "archived_at": "TEXT", "archived_by": "TEXT"}
+          "archived_at": "TEXT", "archived_by": "TEXT", "step": "TEXT", "progress_done": "INTEGER",
+          "progress_total": "INTEGER"}
 _LABELS = ("title", "regulator", "reference", "version_id")
 # a job row without its result (the list never loads document text), and whether the result is still stored
 _ROW = "caller, " + ", ".join(dict.fromkeys(_PUBLIC + tuple(_ADDED))) + ", result IS NOT NULL AS has_result"
@@ -131,7 +137,20 @@ class JobStore:
 
     @staticmethod
     def public(job: dict) -> dict:
-        return {k: job[k] for k in _PUBLIC}
+        """The job as callers see it, with its progress in UC-108's shape: {step, of, name, done, total} (None
+        before it starts) and the names of its kind's steps."""
+        out = {k: job[k] for k in _PUBLIC}
+        steps = REQUIREMENT_STEPS if job["kind"] == "requirements" else STEPS
+        name = job.get("step")
+        out["progress"] = {"step": steps.index(name) + 1 if name in steps else None, "of": len(steps),
+                           "name": name, "done": job.get("progress_done") or 0,
+                           "total": job.get("progress_total") or 0} if name else None
+        out["steps"] = list(steps)
+        return out
+
+    def set_progress(self, job_id: str, step: str, done: int, total: int) -> None:
+        self._q("UPDATE jobs SET step = ?, progress_done = ?, progress_total = ? WHERE job_id = ?",
+                (step, done, total, job_id))
 
     def owned(self, caller: str, submitted_by: Optional[str], archived: bool) -> list:
         """The caller's (and person's) jobs, newest first, without their results."""
