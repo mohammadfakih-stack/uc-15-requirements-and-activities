@@ -740,3 +740,21 @@ def test_a_requirements_only_job_has_seven_steps(env):
     assert job["progress"] is None and len(job["steps"]) == 7                    # queued: nothing reported yet
     body = wait(c, env, job["job_id"])
     assert body["progress"]["of"] == 7 and body["progress"]["name"] in body["steps"]
+
+
+# --------------------------------------------------------------------------- the model comes from config (A7) --
+def test_a_request_may_not_choose_the_model(env):
+    c = env["make"]()
+    r = c.post("/v1/analyses", json=dict(DOC, model="openai/gpt-4o"), headers=H(env, "uc2"))
+    assert r.status_code == 422 and r.json()["problems"][0]["where"] == "body.model"
+    assert c.get("/v1/analyses", headers=H(env, "uc2")).json()["analyses"] == []          # no job was made
+
+
+def test_the_configured_models_run_without_a_model_field(env):
+    from processor import llm_config
+    c = env["make"]()
+    job = c.post("/v1/analyses", json=DOC, headers=H(env, "uc2")).json()
+    wait(c, env, job["job_id"])
+    used = {e["model"] for e in audit_entries(env, "model_call")}
+    assert llm_config.get_config().default in used and "openai/gpt-4o" not in used
+    assert "model" not in audit_entries(env, "job_submitted")[-1]

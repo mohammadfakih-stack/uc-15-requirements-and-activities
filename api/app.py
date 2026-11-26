@@ -91,7 +91,6 @@ class AnalysisRequest(_Strict):
     reanalyse: bool = False
     layers: Literal["full", "requirements"] = "full"
     client_document: bool = Field(False, description="a client's own document: local models only")
-    model: Optional[str] = Field(None, max_length=200, description="a catalogue name; default: the configured one")
 
 
 class FeedbackRequest(_Strict):
@@ -381,7 +380,7 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         meta = {k: getattr(body, k) for k in ("document_title", "regulator", "reference", "publication_date")}
         common = dict(requirement_types=body.requirement_types, regulation_id=body.regulation_id,
                       version_id=body.version_id, previous_documents=previous, reanalyse=body.reanalyse,
-                      **({"model": body.model} if body.model else {}), **meta)
+                      **meta)
 
         def work(hooks: dict) -> dict:
             if body.layers == "requirements":
@@ -391,8 +390,7 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         audit.write("job_submitted", job_id=job["job_id"], caller=who.name, person=who.user,
                     request_id=request.state.request_id,
                     kind=body.layers, input_sha256=fingerprint, regulation_id=body.regulation_id,
-                    version_id=body.version_id, documents=len(body.documents), client_document=body.client_document,
-                    model=body.model)
+                    version_id=body.version_id, documents=len(body.documents), client_document=body.client_document)
         runner.submit(job["job_id"], who, request.state.request_id, work, body.regulation_id, body.client_document)
         return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}"}
 

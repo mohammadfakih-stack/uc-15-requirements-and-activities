@@ -390,7 +390,7 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 |---|---|---|
 | `GET /v1/health` | anyone | up; whether paused |
 | `GET /v1/about` | any key | prompt versions, catalogue models, default model |
-| `POST /v1/analyses` | service | start a job: `202` and `job_id`; body = the library's arguments (`documents` with `text`, optionally `file_base64` + `file_name`, `html` or `sections`; never a file path), plus `layers` (`full` / `requirements`), `client_document`, `model`; `Idempotency-Key` header honoured |
+| `POST /v1/analyses` | service | start a job: `202` and `job_id`; body = the library's arguments (`documents` with `text`, optionally `file_base64` + `file_name`, `html` or `sections`; never a file path), plus `layers` (`full` / `requirements`), `client_document`; `Idempotency-Key` header honoured. No `model` field: the models come from `config/llm.yml` only, and a request naming one is refused (`422`) |
 | `GET /v1/analyses/{job_id}` | the key that started it | state (`queued`, `running`, `done`, `failed`, `cancelled`, `stopped`, `interrupted`), cost, calls; when done, `result` and `disclosure` |
 | `POST /v1/analyses/{job_id}/cancel` | the key that started it | queued: cancelled now; running: stops before its next model call |
 | `POST /v1/feedback` | client | `record_feedback`; the client and person come from the key, never the body |
