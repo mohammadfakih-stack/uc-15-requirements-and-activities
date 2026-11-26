@@ -413,6 +413,11 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   as `{total, page, size, items}`, 50 a page by default and at most 200. `409` before the job is done, `410` once
   its result is deleted. A person's `GET /v1/analyses/{id}` gives summary counts instead of the full result; a
   machine caller's still gives the whole result.
+- **Export:** `GET /v1/analyses/{id}/export?format=xlsx|csv|json` (default `xlsx`) downloads a finished result:
+  Excel with Requirements, Activities and About sheets; CSV as one table (`&table=requirements|activities`), UTF-8
+  with a byte-order mark; JSON as the full result with `format_version`. Row 1 of every sheet and CSV is the AI
+  notice. Cell text never runs as a formula (Excel cells are stored as text; a CSV cell starting with `=` `+` `-`
+  `@` gets a leading apostrophe). Same access as the paged reads; each export is audited as `result_exported`.
 - **Progress:** every job view carries `progress: {step, of, name, done, total}` (null until the job starts) and
   `steps`, the names of its steps: reading, extraction, quotes, gap check, classification, reviewer, duplicates,
   activities, saving (a requirements-only job stops after duplicates, so 7). `done` and `total` count the step's

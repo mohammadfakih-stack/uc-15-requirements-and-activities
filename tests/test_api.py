@@ -758,3 +758,98 @@ def test_the_configured_models_run_without_a_model_field(env):
     used = {e["model"] for e in audit_entries(env, "model_call")}
     assert llm_config.get_config().default in used and "openai/gpt-4o" not in used
     assert "model" not in audit_entries(env, "job_submitted")[-1]
+
+
+# ------------------------------------------------------------------------------------------ export (A9) --
+PLANTED = '=HYPERLINK("http://evil.example","click")'
+
+
+def _export_job(c, title="AML Circular", person="ali", requirements_only=False):
+    """A finished job with _big_result() (one description planted as a formula), written straight to the store."""
+    store = c.app.state.store
+    result = _big_result(12)
+    result["requirements"][0]["description"] = PLANTED
+    result["activities"][0]["evidence_expected"] = ["a list", "of things"]
+    if requirements_only:
+        del result["activities"]
+    job, _ = store.create("rn", "requirements" if requirements_only else "full", "x", None, None, "r1",
+                          submitted_by=person, labels={"title": title})
+    store.finish(job["job_id"], "done", status="completed", result=result)
+    return job["job_id"]
+
+
+def _export(c, env, job, **params):
+    return c.get(f"/v1/analyses/{job}/export", params=params, headers=P(env, "ali"))
+
+
+def test_the_excel_export_has_the_notice_the_tables_and_no_formulas(env):
+    import io
+    import openpyxl
+    from api.export import NOTICE
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _export_job(c)
+    r = _export(c, env, job)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/vnd.openxmlformats")
+    assert r.headers["content-disposition"] == ("attachment; filename=\"AML Circular.xlsx\"; "
+                                                "filename*=UTF-8''AML%20Circular.xlsx")
+    book = openpyxl.load_workbook(io.BytesIO(r.content))
+    assert book.sheetnames == ["Requirements", "Activities", "About"]
+    sheet = book["Requirements"]
+    assert sheet["A1"].value == NOTICE and sheet["A2"].value == "ID" and sheet.max_row == 2 + 12
+    assert (sheet["C3"].value, sheet["C3"].data_type) == (PLANTED, "s")                # kept as text
+    assert sheet["O3"].value in ("Yes", "No")                                          # needs review
+    assert book["Activities"].max_row == 2 + 12 and book["Activities"]["A1"].value == NOTICE
+    about = {row[0].value: row[1].value for row in book["About"].iter_rows()}
+    assert about["Notice"] == NOTICE and about["Analysis"] == "AML Circular" and about["Job ID"] == job
+    assert about["Exported by"] == "ali" and about["Format version"] == "1"
+
+
+def test_the_csv_export_is_one_table_with_the_notice_and_no_formulas(env):
+    import csv as csv_mod
+    from api.export import NOTICE
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _export_job(c, title="تعميم مكافحة غسل الأموال")
+    r = _export(c, env, job, format="csv")
+    assert r.content.startswith(b"\xef\xbb\xbf") and r.headers["content-type"].startswith("text/csv")
+    assert "filename*=UTF-8''" in r.headers["content-disposition"] and "requirements.csv" in r.headers[
+        "content-disposition"]
+    table = list(csv_mod.reader(r.content.decode("utf-8-sig").splitlines()))
+    assert table[0] == [NOTICE] and table[1][0] == "ID" and len(table) == 2 + 12
+    assert table[2][2] == "'" + PLANTED                                                 # can't run as a formula
+    acts = list(csv_mod.reader(_export(c, env, job, format="csv", table="activities")
+                               .content.decode("utf-8-sig").splitlines()))
+    assert acts[1][0] == "Requirement ID" and len(acts) == 2 + 12
+    assert acts[2][9] == '["a list", "of things"]'                                     # a list as JSON text
+
+
+def test_the_json_export_is_the_versioned_full_result(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _export_job(c)
+    body = _export(c, env, job, format="json").json()
+    assert body["format_version"] == 1 and body["job"]["job_id"] == job
+    assert body["disclosure"]["ai_generated"] is True and len(body["result"]["requirements"]) == 12
+
+
+def test_a_requirements_only_export_has_no_activities_sheet(env):
+    import io
+    import openpyxl
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _export_job(c, requirements_only=True)
+    assert openpyxl.load_workbook(io.BytesIO(_export(c, env, job).content)).sheetnames == ["Requirements", "About"]
+
+
+def test_export_is_audited_and_follows_the_read_rules(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = _export_job(c, title='bad/name:"x"')
+    r = _export(c, env, job, format="csv", table="activities")
+    assert 'filename="bad name x - activities.csv"' in r.headers["content-disposition"]
+    assert [(e["format"], e.get("table"), e["person"]) for e in audit_entries(env, "result_exported")] == [
+        ("csv", "activities", "ali")]
+    assert _export(c, env, job, format="pdf").status_code == 422
+    assert c.get(f"/v1/analyses/{job}/export", headers=P(env, "sara")).status_code == 404
+    assert audit_entries(env, "access_denied")[-1]["person"] == "sara"
+    queued = _stored_job(c, state="queued")
+    assert _export(c, env, queued).status_code == 409
+    _backdate(c, job, "finished_at", days=8)
+    assert _export(c, env, job).status_code == 410
+    assert len(audit_entries(env, "result_exported")) == 1                              # refusals aren't exports

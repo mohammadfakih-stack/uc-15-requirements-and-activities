@@ -10,6 +10,8 @@
     GET  /v1/analyses/{job_id}          its caller  state, cost, and the result with its AI disclosure when done
     POST /v1/analyses/{job_id}/cancel   its caller  queued: cancelled now; running: stops before its next call
     GET  /v1/analyses/{job_id}/requirements[/{local_id}] | /activities | /flags | /sections
+    GET  /v1/analyses/{job_id}/export?format=xlsx|csv|json[&table=requirements|activities]
+                                        its caller  a finished result as a file, with the AI notice (api/export.py)
                                         its caller  a finished result in pages of 50 ({total, page, size, items}),
                                                     one requirement with its source text, flags, section status
     POST /v1/feedback                   client      a client's corrections; the client comes from the key
@@ -38,10 +40,11 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import uc15
+from api import export as exports
 from api import settings as api_settings
 from api.audit import AuditLog
 from api.jobs import JobStore, now as _now
@@ -513,6 +516,29 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                 and (not frequency_type or a.get("frequency_type") == frequency_type)
                 and (not department or a.get("suggested_department") == department)]
         return _page(rows, page, size)
+
+    @app.get("/v1/analyses/{job_id}/export")
+    def export_analysis(job_id: str, request: Request, format: Literal["xlsx", "csv", "json"] = "xlsx",
+                        table: Literal["requirements", "activities"] = "requirements",
+                        who: Caller = Depends(role("service"))):
+        result = finished(job_id, who, request)
+        job, disclosure = store.get(job_id), _disclosure(result)
+        if format == "xlsx":
+            about = [("Analysis", job["title"] or ""), ("Job ID", job_id), ("Finished at", job["finished_at"] or ""),
+                     ("Exported at", _now()), ("Exported by", who.user or who.name),
+                     ("Models", ", ".join(disclosure["models"])),
+                     ("Prompt versions", "; ".join(f"{k} = {v}" for k, v in disclosure["prompt_versions"].items())),
+                     ("Format version", str(exports.FORMAT_VERSION))]
+            data, name = exports.to_xlsx(result, about), exports.file_name(job["title"], job_id, "xlsx")
+        elif format == "csv":
+            data, name = exports.to_csv(result, table), exports.file_name(job["title"], job_id, "csv", table)
+        else:
+            data = exports.to_json(result, store.public(job), disclosure)
+            name = exports.file_name(job["title"], job_id, "json")
+        audit.write("result_exported", job_id=job_id, caller=who.name, person=who.user, format=format,
+                    table=table if format == "csv" else None, request_id=request.state.request_id)
+        return Response(content=data, media_type=exports.MEDIA[format],
+                        headers={"Content-Disposition": exports.disposition(name)})
 
     @app.get("/v1/analyses/{job_id}/flags")
     def get_flags(job_id: str, request: Request, who: Caller = Depends(role("service"))):
