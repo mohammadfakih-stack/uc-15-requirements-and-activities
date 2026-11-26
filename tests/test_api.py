@@ -429,7 +429,7 @@ def test_a_job_file_from_before_people_gains_the_submitted_by_column(tmp_path):
             VALUES ('j1', 'uc2', 'full', 'done', 'k1', 'x', '2026-11-01T00:00:00+00:00');""")
     old.close()
     store = JobStore(str(tmp_path))
-    assert store.get("j1")["submitted_by"] is None
+    assert store.get("j1")["submitted_by"] is None and store.get("j1")["title"] is None   # later columns added
     job, created = store.create("uc2", "full", "x", "k1", None, "r1")
     assert job["job_id"] == "j1" and not created                               # the old key still finds its job
     indexes = {r["name"] for r in store._q("PRAGMA index_list(jobs)")}
@@ -604,3 +604,87 @@ def test_a_person_gets_summary_counts_and_a_machine_caller_the_whole_result(env)
     assert len(theirs["result"]["requirements"]) == 120 and "summary" not in theirs
     paged = c.get(f"/v1/analyses/{_stored_job(c, caller='uc2', person=None)}/requirements", headers=H(env, "uc2"))
     assert paged.status_code == 200 and paged.json()["total"] == 120          # machine callers can page too
+
+
+# ------------------------------------------------------------- the list, recent activity and archive (A3) --
+def _job(c, title, regulation_id=None, caller="rn", person="ali", state="done", ended_days_ago=0):
+    """A job written straight into the job file (no model calls), with its labels, ended as `state`."""
+    store = c.app.state.store
+    job, _ = store.create(caller, "full", "x", None, regulation_id, "r1", submitted_by=person,
+                          labels={"title": title, "regulator": "SBP"})
+    if state == "done":
+        store.finish(job["job_id"], "done", status="completed", result={"requirements": []})
+    elif state != "queued":
+        store.finish(job["job_id"], state, error=state)
+    if ended_days_ago:
+        _backdate(c, job["job_id"], "finished_at", days=ended_days_ago)
+    return job["job_id"]
+
+
+def test_the_list_has_one_row_per_regulation_with_its_earlier_versions(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    v1 = _job(c, "AML circular v1", regulation_id=5)
+    v2 = _job(c, "AML circular v2", regulation_id=5)
+    failed = _job(c, "KYC rules", regulation_id=9, state="failed")
+    expired = _job(c, "One-off upload", ended_days_ago=8)                        # no regulation; result past 7 days
+    _job(c, "Sara's analysis", regulation_id=5, person="sara")
+    _job(c, "UC-2's analysis", regulation_id=5, caller="uc2", person=None)
+    rows = c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"]
+    assert [r["job_id"] for r in rows] == [expired, failed, v2]                  # newest first, one per regulation
+    assert [v["job_id"] for v in rows[2]["versions"]] == [v1]
+    assert [r["result"] for r in rows] == ["deleted", None, "available"]         # failed: never had one
+    assert rows[2]["title"] == "AML circular v2" and rows[2]["regulator"] == "SBP" and rows[2]["archived"] is None
+    assert [r["title"] for r in c.get("/v1/analyses", headers=P(env, "sara")).json()["analyses"]] == [
+        "Sara's analysis"]
+    assert [r["title"] for r in c.get("/v1/analyses", headers=H(env, "uc2")).json()["analyses"]] == [
+        "UC-2's analysis"]
+
+
+def test_archive_hides_an_ended_analysis_and_restore_brings_it_back(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    kept, hidden = _job(c, "Kept"), _job(c, "Hidden")
+    done = c.post(f"/v1/analyses/{hidden}/archive", headers=P(env, "ali")).json()
+    assert done["archived"]["by"] == "ali" and done["archived"]["at"]
+    assert [r["job_id"] for r in c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"]] == [kept]
+    archived = c.get("/v1/analyses", params={"archived": "true"}, headers=P(env, "ali")).json()
+    assert archived["archived"] is True and [r["job_id"] for r in archived["analyses"]] == [hidden]
+    assert c.post(f"/v1/analyses/{hidden}/restore", headers=P(env, "ali")).json()["archived"] is None
+    assert len(c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"]) == 2
+    events = [(e["event"], e["person"])
+              for e in audit_entries(env, "job_archived") + audit_entries(env, "job_restored")]
+    assert events == [("job_archived", "ali"), ("job_restored", "ali")]
+
+
+def test_archive_waits_for_the_end_and_only_for_your_own(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    queued = _job(c, "Still queued", state="queued")
+    r = c.post(f"/v1/analyses/{queued}/archive", headers=P(env, "ali"))
+    assert (r.status_code, r.json()["error"]) == (409, "the analysis is queued: cancel it first, or wait for it to end")
+    mine = _job(c, "Mine")
+    assert c.post(f"/v1/analyses/{mine}/archive", headers=P(env, "sara")).status_code == 404
+    assert [(e["job_id"], e["person"]) for e in audit_entries(env, "access_denied")] == [(mine, "sara")]
+    assert c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"][0]["archived"] is None
+
+
+def test_recent_activity_lists_up_to_30_ended_in_the_last_7_days(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    _job(c, "Old", ended_days_ago=8)
+    _job(c, "Waiting", state="queued")
+    hidden = _job(c, "Archived")
+    c.post(f"/v1/analyses/{hidden}/archive", headers=P(env, "ali"))
+    ids = [_job(c, f"Job {i}", state="failed" if i == 31 else "done") for i in range(32)]
+    _job(c, "Sara's", person="sara")
+    body = c.get("/v1/analyses/activity", headers=P(env, "ali")).json()
+    assert body["now"] and len(body["ended"]) == 30
+    assert [e["job_id"] for e in body["ended"]] == ids[::-1][:30]                 # newest first
+    assert body["ended"][0] == {"job_id": ids[31], "title": "Job 31", "state": "failed", "status": None,
+                                "finished_at": body["ended"][0]["finished_at"]}
+
+
+def test_a_new_analysis_carries_its_title_into_the_list(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    job = c.post("/v1/analyses", json=dict(DOC, regulator="SBP", reference="BPRD 4"), headers=P(env, "ali")).json()
+    assert (job["title"], job["regulator"], job["reference"]) == ("Probe", "SBP", "BPRD 4")
+    wait_as(c, P(env, "ali"), job["job_id"])
+    row = c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"][0]
+    assert (row["title"], row["state"], row["result"]) == ("Probe", "done", "available")

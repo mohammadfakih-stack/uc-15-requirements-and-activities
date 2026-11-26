@@ -33,7 +33,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     status TEXT,
     error TEXT,
-    result TEXT
+    result TEXT,
+    title TEXT,
+    regulator TEXT,
+    reference TEXT,
+    version_id INTEGER,
+    archived_at TEXT,
+    archived_by TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_regulation ON jobs (regulation_id, state);
 CREATE TABLE IF NOT EXISTS spend (caller TEXT NOT NULL, day TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0,
@@ -49,8 +55,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency_person
     WHERE idempotency_key IS NOT NULL;
 """
 
-_PUBLIC = ("job_id", "submitted_by", "kind", "state", "regulation_id", "created_at", "started_at", "finished_at",
-           "cost_usd", "model_calls", "status", "error")
+_PUBLIC = ("job_id", "submitted_by", "kind", "state", "title", "regulator", "reference", "regulation_id",
+           "version_id", "created_at", "started_at", "finished_at", "cost_usd", "model_calls", "status", "error")
+
+# columns added after the first release, with their types: _upgrade() adds any an older job file lacks
+_ADDED = {"submitted_by": "TEXT", "title": "TEXT", "regulator": "TEXT", "reference": "TEXT", "version_id": "INTEGER",
+          "archived_at": "TEXT", "archived_by": "TEXT"}
+_LABELS = ("title", "regulator", "reference", "version_id")
+# a job row without its result (the list never loads document text), and whether the result is still stored
+_ROW = "caller, " + ", ".join(dict.fromkeys(_PUBLIC + tuple(_ADDED))) + ", result IS NOT NULL AS has_result"
 
 
 def now() -> str:
@@ -75,10 +88,11 @@ class JobStore:
             self._db.executescript(_INDEXES)
 
     def _upgrade(self) -> None:
-        """A job file from before 2026-11-26 has no submitted_by column: add it (its jobs are all a key's own)."""
+        """A job file from before 2026-11-26 lacks the later columns (person, labels, archive): add them empty."""
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "submitted_by" not in columns:
-            self._db.execute("ALTER TABLE jobs ADD COLUMN submitted_by TEXT")
+        for name, kind in _ADDED.items():
+            if name not in columns:
+                self._db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
 
     def _q(self, sql: str, args=()):
         with self._lock:
@@ -90,8 +104,11 @@ class JobStore:
 
     # ---- jobs ------------------------------------------------------------------------------------------------- #
     def create(self, caller: str, kind: str, input_sha256: str, idempotency_key: Optional[str],
-               regulation_id: Optional[int], request_id: str, submitted_by: Optional[str] = None):
-        """(job, created): an existing job when this caller (and person) already used the idempotency key."""
+               regulation_id: Optional[int], request_id: str, submitted_by: Optional[str] = None,
+               labels: Optional[dict] = None):
+        """(job, created): an existing job when this caller (and person) already used the idempotency key.
+        `labels`: title, regulator, reference, version_id, for the list (labels only, never document text)."""
+        labels = {k: (labels or {}).get(k) or None for k in _LABELS}
         with self._lock:
             if idempotency_key:
                 row = self._db.execute("SELECT * FROM jobs WHERE caller = ? AND COALESCE(submitted_by, '') = ? "
@@ -102,9 +119,10 @@ class JobStore:
             job_id = secrets.token_hex(8)
             self._db.execute(
                 "INSERT INTO jobs (job_id, caller, submitted_by, kind, state, idempotency_key, input_sha256, "
-                "regulation_id, request_id, created_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+                "regulation_id, request_id, created_at, title, regulator, reference, version_id) "
+                "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job_id, caller, submitted_by, kind, idempotency_key, input_sha256, regulation_id, request_id,
-                 now()))
+                 now(), *labels.values()))
             return dict(self._db.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()), True
 
     def get(self, job_id: str) -> Optional[dict]:
@@ -114,6 +132,28 @@ class JobStore:
     @staticmethod
     def public(job: dict) -> dict:
         return {k: job[k] for k in _PUBLIC}
+
+    def owned(self, caller: str, submitted_by: Optional[str], archived: bool) -> list:
+        """The caller's (and person's) jobs, newest first, without their results."""
+        rows = self._q(f"SELECT {_ROW} FROM jobs WHERE caller = ? AND COALESCE(submitted_by, '') = ? "
+                       f"AND (archived_at IS NOT NULL) = ? ORDER BY created_at DESC, rowid DESC",
+                       (caller, submitted_by or "", int(archived)))
+        return [dict(r) for r in rows]
+
+    def ended_since(self, caller: str, submitted_by: Optional[str], since: str, limit: int) -> list:
+        """The caller's (and person's) jobs that ended at or after `since`, newest first; archived ones left out."""
+        rows = self._q(f"SELECT {_ROW} FROM jobs WHERE caller = ? AND COALESCE(submitted_by, '') = ? "
+                       f"AND archived_at IS NULL AND finished_at >= ? ORDER BY finished_at DESC, rowid DESC LIMIT ?",
+                       (caller, submitted_by or "", since, limit))
+        return [dict(r) for r in rows]
+
+    def set_archived(self, job_id: str, by: Optional[str]) -> None:
+        """Hides a job from the list (`by` = who), or shows it again (None). Archiving twice keeps the first time."""
+        if by is None:
+            self._q("UPDATE jobs SET archived_at = NULL, archived_by = NULL WHERE job_id = ?", (job_id,))
+        else:
+            self._q("UPDATE jobs SET archived_at = ?, archived_by = ? WHERE job_id = ? AND archived_at IS NULL",
+                    (now(), by, job_id))
 
     def active_for_regulation(self, regulation_id: int) -> Optional[str]:
         row = self._one("SELECT job_id FROM jobs WHERE regulation_id = ? AND state IN ('queued', 'running')",

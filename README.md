@@ -413,6 +413,11 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   as `{total, page, size, items}`, 50 a page by default and at most 200. `409` before the job is done, `410` once
   its result is deleted. A person's `GET /v1/analyses/{id}` gives summary counts instead of the full result; a
   machine caller's still gives the whole result.
+- **Listing analyses:** `GET /v1/analyses?archived=` lists the caller's own analyses, one row per regulation with
+  its earlier versions under `versions`, newest first, each marked `result: available` or `deleted` (job rows
+  outlive their results). Not paged. `GET /v1/analyses/activity` gives those that ended in the last 7 days, at most
+  30, for a notification bell. `POST /v1/analyses/{id}/archive` and `/restore` hide an ended analysis from the
+  list or show it again; both are audited. Jobs keep their title, regulator, reference and version ID for the list.
 - **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
   holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
   `interrupted`; send it again. Results are deleted 7 days after the job finished (`result_days`); a machine

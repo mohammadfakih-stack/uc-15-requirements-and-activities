@@ -3,6 +3,10 @@
     GET  /v1/health                     anyone      up, and whether the kill switch is on
     GET  /v1/about                      any key     prompt versions, catalogue models, the default model
     POST /v1/analyses                   service     start a job (202 + job_id); Idempotency-Key honoured
+    GET  /v1/analyses?archived=         service     the caller's own analyses, one row per regulation with its
+                                                    earlier versions (not paged; results are kept for days)
+    GET  /v1/analyses/activity          service     the caller's analyses that ended in the last 7 days, at most 30
+    POST /v1/analyses/{job_id}/archive | /restore   hide an ended analysis from the list, or show it again
     GET  /v1/analyses/{job_id}          its caller  state, cost, and the result with its AI disclosure when done
     POST /v1/analyses/{job_id}/cancel   its caller  queued: cancelled now; running: stops before its next call
     GET  /v1/analyses/{job_id}/requirements[/{local_id}] | /activities | /flags | /sections
@@ -40,7 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import uc15
 from api import settings as api_settings
 from api.audit import AuditLog
-from api.jobs import JobStore
+from api.jobs import JobStore, now as _now
 from api.keys import Caller, KeyRing, Viewer
 from api.runner import Runner
 
@@ -151,6 +155,32 @@ def _disclosure(result: dict) -> dict:
 
 
 PAGE, MAX_PAGE = 50, 200                             # rows a page, as UC-108's item lists
+ACTIVITY_DAYS, ACTIVITY_MAX = 7, 30                  # the recent-activity feed, as UC-108's /check-activity
+
+
+def _list_row(job: dict) -> dict:
+    """A job as the list shows it: its public fields, whether its result is still there, and its archive mark."""
+    row = JobStore.public(job)
+    row["result"] = ("available" if job["has_result"] else "deleted") if job["state"] == "done" else None
+    row["archived"] = {"at": job["archived_at"], "by": job["archived_by"]} if job["archived_at"] else None
+    return row
+
+
+def _by_regulation(jobs: list) -> list:
+    """Newest-first jobs as one row per regulation: its latest analysis, the earlier ones under `versions`
+    (newest first). An analysis with no regulation is a row of its own."""
+    rows, seen = [], {}
+    for job in jobs:
+        row = _list_row(job)
+        key = job["regulation_id"]
+        if key is not None and key in seen:
+            seen[key]["versions"].append(row)
+            continue
+        row["versions"] = []
+        rows.append(row)
+        if key is not None:
+            seen[key] = row
+    return rows
 
 
 def _summary(result: dict) -> dict:
@@ -341,7 +371,9 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                 raise HTTPException(409, f"regulation {body.regulation_id} is already being analysed "
                                          f"(job {running})")
         job, created = store.create(who.name, body.layers, fingerprint, idempotency_key, body.regulation_id,
-                                    request.state.request_id, submitted_by=who.user)
+                                    request.state.request_id, submitted_by=who.user,
+                                    labels={"title": body.document_title, "regulator": body.regulator,
+                                            "reference": body.reference, "version_id": body.version_id})
         if not created:
             if job["input_sha256"] != fingerprint:
                 raise HTTPException(422, "this Idempotency-Key was used with a different request")
@@ -363,6 +395,38 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                     model=body.model)
         runner.submit(job["job_id"], who, request.state.request_id, work, body.regulation_id, body.client_document)
         return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}"}
+
+    @app.get("/v1/analyses")
+    def list_analyses(archived: bool = False, who: Caller = Depends(role("service"))):
+        purge()
+        return {"archived": archived, "analyses": _by_regulation(store.owned(who.name, who.user, archived))}
+
+    @app.get("/v1/analyses/activity")
+    def recent_activity(who: Caller = Depends(role("service"))):
+        from datetime import datetime, timedelta, timezone
+        since = (datetime.now(timezone.utc) - timedelta(days=ACTIVITY_DAYS)).isoformat(timespec="seconds")
+        ended = store.ended_since(who.name, who.user, since, ACTIVITY_MAX)
+        return {"now": _now(), "ended": [{k: job[k] for k in ("job_id", "title", "state", "status", "finished_at")}
+                                         for job in ended]}
+
+    def archive_or_restore(job_id: str, request: Request, who: Caller, archive: bool) -> dict:
+        job = own_job(job_id, who, request)
+        if job["state"] in ("queued", "running"):
+            raise HTTPException(409, f"the analysis is {job['state']}: cancel it first, or wait for it to end")
+        store.set_archived(job_id, (who.user or who.name) if archive else None)
+        audit.write("job_archived" if archive else "job_restored", job_id=job_id, caller=who.name, person=who.user,
+                    request_id=request.state.request_id)
+        job = store.get(job_id)
+        return {**store.public(job),
+                "archived": {"at": job["archived_at"], "by": job["archived_by"]} if job["archived_at"] else None}
+
+    @app.post("/v1/analyses/{job_id}/archive")
+    def archive_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
+        return archive_or_restore(job_id, request, who, True)
+
+    @app.post("/v1/analyses/{job_id}/restore")
+    def restore_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
+        return archive_or_restore(job_id, request, who, False)
 
     @app.get("/v1/analyses/{job_id}")
     def get_analysis(job_id: str, request: Request, who: Caller = Depends(role("service"))):
