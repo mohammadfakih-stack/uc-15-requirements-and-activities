@@ -52,10 +52,13 @@ def env(tmp_path, monkeypatch):
              ("lead", "reviewer", None), ("ops", "admin", None), ("rn", "gateway", None)]}
 
     def make(**over):
+        # the header names and roles these tests use, whatever the live config/uc15.yml sets
         return TestClient(create_app(dict({"data_dir": str(tmp_path / "data"), "keys_file": keyfile,
                                            "max_jobs": 1,
                                            "cost_cap_per_job_usd": 100, "daily_cap_per_key_usd": 1000,
-                                           "requests_per_minute": 100000}, **over)))
+                                           "requests_per_minute": 100000,
+                                           "user_header": "X-User", "department_header": "X-Department",
+                                           "roles_header": "X-Roles", "analysis_roles": []}, **over)))
     return {"make": make, "keys": keys, "data": tmp_path / "data"}
 
 
