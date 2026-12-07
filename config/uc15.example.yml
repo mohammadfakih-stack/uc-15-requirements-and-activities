@@ -3,11 +3,13 @@
 
 storage:
   # Off when this file or the setting is absent.
-  # true: the saved model is used, every LLM call is recorded, and a full
-  # analysis (uc15.analyze) saves its requirements and activities, versioned, in
-  # the database (MSSQL_* in .env).
-  # false: nothing is read from or written to a database, and none is needed. The
-  # caller gets everything in the result and decides what to keep.
+  # true: UC-15's own SQL Server database (UC15_DB, else MSSQL_* in .env; made by
+  # `python -m storage.migrate --create-database`). Jobs and their results (kept,
+  # never purged), the audit log, and the register: a full analysis saves its
+  # requirements and activities there, versioned. Every LLM call is recorded with
+  # its job. Models always come from config/llm.yml.
+  # false: the local job and audit files only (development and tests); nothing is
+  # saved to a register, and no database or ODBC driver is needed.
   enabled: false
 
 # The requirement types a run uses when storage is off (CHG-007). With storage on

@@ -10,7 +10,7 @@ os.environ.setdefault("OPENROUTER_API_KEY", "test")
 
 import processor.llm_client as lc
 from processor import analysis
-from storage import llm_settings
+from storage import db as db_module
 from storage.mssql_repo import MSSQLRepository
 from storage.mssql_storage import MSSQLStorage
 from tests.test_feedback import _needed
@@ -29,17 +29,19 @@ class FakeCursor:
             raise RuntimeError(f"refused: {self.conn.fail_on}")
         self.conn.log.append(sql.split()[0].upper())
         self._all, self._one, self.rowcount = [], None, 1
-        if "COL_LENGTH" in sql:
-            self._one = tuple(1 for _ in llm_settings.SETUP_OBJECTS)
+        if "OBJECT_ID('uc15.schema_version'" in sql:      # the migration check: up to date
+            self._one = (1,)
+        elif "FROM uc15.schema_version" in sql:
+            self._all = [(v,) for v, _, _ in db_module.migrations()]
         elif "llm_settings" in sql:
             self._one = ("saved/model",)
         elif "OUTPUT INSERTED" in sql:
             self._one = (next(self.conn.db.ids),)
         elif "SELECT requirement_type_id" in sql:
             self._one = (1,)
-        elif "SELECT name FROM RequirementType" in sql:
+        elif "SELECT name FROM uc15.RequirementType" in sql:
             self._all = [("Reporting",)]
-        if sql.startswith("INSERT INTO llm_usage"):
+        if sql.startswith("INSERT INTO uc15.llm_usage"):
             self.conn.db.usage_rows += 1
         return self
 
@@ -103,7 +105,7 @@ def test_a_save_is_one_connection_and_one_commit():
 
 
 def test_an_error_partway_rolls_the_whole_save_back():
-    db = FakeDB(fail_on="INSERT INTO Activity")
+    db = FakeDB(fail_on="INSERT INTO uc15.Activity")
     repo = _repo(db)
     with pytest.raises(RuntimeError):
         with repo.transaction():
@@ -142,12 +144,12 @@ def provider(monkeypatch):
 
 
 def test_a_failed_save_loses_no_analysis_writes_nothing_and_can_be_retried(provider):
-    db = FakeDB(fail_on="INSERT INTO Activity")          # the save breaks partway, after the first requirement
+    db = FakeDB(fail_on="INSERT INTO uc15.Activity")          # the save breaks partway, after the first requirement
     storage = MSSQLStorage(_repo(db))
     out = analysis.analyze(DOCS, storage=storage, regulation_id=1, version_id=1)
     assert len(out["requirements"]) == 2 and out["activities"]           # the analysis is all there
     assert out["save"]["saved"] is False and out["save"]["rolled_back"] is True
-    assert "refused: INSERT INTO Activity" in out["save"]["error"]
+    assert "refused: INSERT INTO uc15.Activity" in out["save"]["error"]
     assert out["status"] == "completed_with_errors" and out["failed"][-1]["step"] == "save"
     save_conns = [c for c in db.conns if "INSERT" in c.log and c.rollbacks]
     assert len(save_conns) == 1 and save_conns[0].commits == 0

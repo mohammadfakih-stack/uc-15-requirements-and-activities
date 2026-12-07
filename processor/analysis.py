@@ -67,10 +67,12 @@ def save_result(storage: Storage, regulation_id: int, version_id: int, result: d
 def _hook(analyzer, storage: Optional[Storage], step: str, regulation_id, version_id, hooks: Optional[dict]) -> None:
     """The storage's usage recorder and the caller's hooks (the API service): `on_usage` (after each call, with the
     usage record), `before_call` (before each call; may raise llm_client.RunStopped) and `on_progress` (step, done,
-    total: processor/progress.py)."""
+    total: processor/progress.py). `job_id` in the hooks (the API's job) is stamped on the storage's usage rows."""
     client = analyzer.client
     analyzer.on_progress = (hooks or {}).get("on_progress")
-    recorders = [storage.usage_recorder(step, regulation_id, version_id)] if storage else []
+    job_id = (hooks or {}).get("job_id")
+    recorders = ([storage.usage_recorder(step, regulation_id, version_id, **({"job_id": job_id} if job_id else {}))]
+                 if storage else [])
     if hooks and hooks.get("on_usage"):
         recorders.append(hooks["on_usage"])
     if recorders:

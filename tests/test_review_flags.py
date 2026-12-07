@@ -140,7 +140,7 @@ def test_the_real_repo_merges_json_lists_and_raises_only_without_an_open_flag():
     cur = _Cur(have=json.dumps(["quote not found"]))
     assert _real(cur).add_requirement_review_reasons(5, ["quote not found", "possible restatement"]) is True
     sql, params = cur.sql[-1]
-    assert sql.startswith("UPDATE Requirement SET review_reasons") and json.loads(params[0]) == [
+    assert sql.startswith("UPDATE uc15.Requirement SET review_reasons") and json.loads(params[0]) == [
         "quote not found", "possible restatement"]
     cur = _Cur(have=json.dumps(["quote not found"]))
     assert _real(cur).add_activity_review_reasons(5, ["quote not found"]) is False

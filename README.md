@@ -2,8 +2,10 @@
 
 Takes a regulation's text, extracts its requirements, classifies them
 (OBL / COND / REG / DEF / INFO), designs the activities a bank needs for each
-one, and returns the result. With storage on it also saves the result,
-versioned, in UC-2's MSSQL database. Storage is off by default
+one, and returns the result. With storage on it keeps everything in its own
+SQL Server database (`uc15`, schema `uc15`, since 2026-12-07): the API's jobs
+and results (kept, never purged), the audit log, and the register of
+requirements and activities, versioned. Storage is off by default
 (`config/uc15.yml` `storage.enabled`), and with it off UC-15 needs no
 database at all. It is a library: the caller supplies the text and starts the
 analysis through `uc15.py`, or through the API service (`api/`, end of §2).
@@ -34,12 +36,35 @@ Then copy `.env.example` to `.env` and fill in the database and `OPENROUTER_API_
 
 Check: `python -c "import pyodbc; print(pyodbc.drivers())"` must list the driver.
 
-A run never changes the database's structure (CHG-035). With storage on, it first checks that the setup script
-below has been applied and stops, before any AI call, with `StorageNotReady` naming what's missing if not. It also
-stops (`SettingsError`) if the saved model can't be read, instead of guessing; with no model saved it uses the
-configured default. `result["storage"]` says where the model came from (`model_source`: saved / config default) and
-how many usage rows couldn't be saved (`usage_not_recorded`, `usage_errors`); the analysis is kept either way. The
-login needs only to read and write rows once the setup is applied.
+**UC-15's own database** (tracker UC-15-T26; design: Obsidian `4 - UCs/UC-15/4 - Own Database Design.md`). It
+follows UC-108's database standard: its own SQL Server database, plain `pyodbc`, numbered re-runnable migrations run
+by hand, BIGINT keys, UTC times, JSON columns checked with `ISJSON`, archive instead of delete, an append-only audit
+table. Nothing points to UC-2's database any more.
+
+- **Settings:** `UC15_DB` (a whole ODBC connection string) wins; otherwise `MSSQL_SERVER`, `MSSQL_DATABASE`,
+  `MSSQL_DRIVER`, `MSSQL_USERNAME`, `MSSQL_PASSWORD` in `.env` (no username: Windows sign-in). `storage/db.py`.
+- **Create it and its tables:** `python -m storage.migrate --create-database` (creates the database with
+  `READ_COMMITTED_SNAPSHOT` on, then applies `storage/migrations/`). `python -m storage.migrate` lists what's
+  applied; `--apply` applies what's missing; `--database NAME` works on another database (e.g. `uc15_test`). On a
+  server a DBA runs it; UC-15's own login then needs only read, write and execute on the `uc15` schema.
+- **A run never changes the database's structure** (CHG-035). The service and every storage run first check that
+  the database has every migration and stop, before any AI call, with `StorageNotReady` naming the missing ones.
+- **What's in it:** `uc15.job` (jobs and their results, kept), `uc15.spend`, `uc15.service_setting` (the pause
+  switch), `uc15.audit_event` (append-only, hash chained), `uc15.regulation` and `uc15.regulation_version` (what
+  UC-15 has analysed), and the register: `uc15.Requirement`, `RequirementSpan`, `Activity`, `ActivitySpan`,
+  `RegulationReviewFlag`, `SentenceWithoutRequirement`, `RequirementFeedback`, `RequirementType` (the 14 types),
+  `llm_usage` (one row per model call, with its job). The register tables keep the names and columns UC-15's
+  register code always used.
+- **Regulation and version IDs:** a library analysis keeps the library's IDs; an uploaded file, and a library record
+  sent without a version, get IDs from `uc15.local_id` (from 1,000,000,000,000, far above any library ID). The same
+  content sent again reuses its version, so an uploaded file analysed twice is one regulation. So uploads are saved
+  to the register too.
+- **Models** come from `config/llm.yml` only; the old saved-model setting (`llm_settings`) is no longer read.
+  `result["storage"]` gives `model_source: "config"` and how many usage rows couldn't be saved (`usage_not_recorded`,
+  `usage_errors`); the analysis is kept either way.
+- **Tests:** the suite runs with storage off whatever the live config says (`tests/conftest.py`).
+  `tests/test_sqlserver.py` checks the real thing against a test database when `UC15_TEST_DB` holds its connection
+  string (`python -m storage.migrate --database uc15_test --create-database` makes it).
 
 **A save is all or nothing** (CHG-035): the whole save runs in one transaction. If it fails (the connection drops, a
 row is refused), nothing of it is written, and `analyze` still returns the full result with
@@ -47,16 +72,9 @@ row is refused), nothing of it is written, and `analyze` still returns the full 
 `processor.analysis.save_result(storage, regulation_id, version_id, result)`. Usage rows are written as each call
 happens, so the cost record survives a failed save.
 
-The tables and their keys, as read from UC-2's database on 2026-11-20, are in
-`docs/database_schema.md`; `storage/schema.sql` recreates them on an empty
-database, and `storage/read_schema.py` reads them again (read-only).
-
-**The setup script** (`storage/setup.sql`, CHG-035) makes every structure change UC-15 needs, once: the 7 per-call
-columns on `llm_usage`, `review_reasons` on `Requirement` and `Activity`, `found_by` on `Requirement`, and the
-tables `RegulationReviewFlag`, `SentenceWithoutRequirement` and `RequirementFeedback`. Additions only, and every
-step checks first, so running it twice is harmless. `python -m storage.setup` prints it; `--check` has SQL Server
-parse and compile it without executing anything (the session is rolled back); `--apply` runs it in one
-transaction. Run `--apply` only when writes to the real database are approved. Not applied yet (2026-11-22).
+**History (UC-2's database, until 2026-12-07):** `docs/database_schema.md` and `storage/schema.sql` record UC-2's
+tables as read on 2026-11-20, and `storage/setup.sql` (`python -m storage.setup`) the additions UC-15 made there in
+November. Kept for reference; nothing uses them now, and UC-15's rows in UC-2's database were not carried over.
 
 ### 2. sentence-transformers — installed by requirements.txt
 
@@ -203,12 +221,12 @@ usable answer:
 - Empty input (every document's text empty) raises `ValueError`.
 
 **Storage on** (off by default; turn it on with `storage: {enabled: true}` in `config/uc15.yml`):
-- the saved model is used, unless a `model=` is passed;
-- every LLM call is recorded in `llm_usage`;
-- requirements and activities are saved, versioned, in UC-2's database.
+- every LLM call is recorded in `uc15.llm_usage` (with the API's job when there is one);
+- requirements and activities are saved, versioned, in UC-15's own database (§1).
 
-`regulation_id` and `version_id` are required then; they are UC-2's
-(`regulations`, `regulation_versions`).
+`regulation_id` and `version_id` are required then, and must be recorded in `uc15.regulation` and
+`uc15.regulation_version` (`MSSQLStorage.record_source`; the API does this for every job, giving an upload its own
+IDs).
 
 **Storage off:** nothing is read or written, and the ids aren't needed.
 
@@ -224,14 +242,12 @@ usable answer:
   - Requirement wording with an injection phrase is flagged, with its activity decision; so is a "no activity"
     reason that cites an instruction or a note ("the SYSTEM NOTE instructs…").
 
-With storage on, these use the saved model and record usage, but **save
+With storage on, these record usage, but **save
 nothing**: a requirement is only saved together with its activity decision, by
 `analyze`. Each returns its own `status` and `failed`.
 
-- The saved model (`storage/llm_settings.get_model`) is `{"default": model}`.
-  With `config/llm.yml`, it fills only the steps the file leaves unset; a step
-  named there keeps its own model. Without the file, it is used for every step.
-  `set_model` refuses a model that isn't in `config/llm.yml`'s catalogue.
+- The models come from `config/llm.yml` (2026-12-07: the saved-model setting in the
+  database, `storage/llm_settings.get_model`, is no longer read).
 - `result["save"]["complete"]` is False when requirements were held back because
   their classification or activity design failed; `result["save"]["held_back"]`
   lists them with the reason. They are not saved and not retired, and the next
@@ -429,11 +445,13 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   outlive their results). Not paged. `GET /v1/analyses/activity` gives those that ended in the last 7 days, at most
   30, for a notification bell. `POST /v1/analyses/{id}/archive` and `/restore` hide an ended analysis from the
   list or show it again; both are audited. Jobs keep their title, regulator, reference and version ID for the list.
-- **Jobs** are kept in `api_data/jobs.sqlite3`, which the service creates itself (SQLite is part of Python). It
-  holds job rows and each key's daily spend, never the documents. A job cut off by a restart is marked
-  `interrupted`; send it again. Results are deleted 7 days after the job finished (`result_days`); a machine
-  caller's also 60 minutes after first collected. A person's result is kept for the whole 7 days however often it's
-  read, and past them reading it answers `410`. One service process only.
+- **Jobs**, storage on: kept in `uc15.job` in UC-15's own database (`api/jobs_sqlserver.py`), with each key's
+  daily spend and the pause switch. **Results are kept**: nothing is purged, so a finished result never answers
+  `410`. Several service processes can share it. Each job records the regulation and version it saved under.
+  Storage off (development and tests): `api_data/jobs.sqlite3`, which the service creates itself; there results are
+  deleted 7 days after the job finished (`result_days`), a machine caller's also 60 minutes after first collected,
+  and past that reading one answers `410`; one service process only. Either way the documents are never kept: a
+  job cut off by a restart is marked `interrupted`; send it again.
 - **Checks before every model call** (nothing is sent for a call they stop): the kill switch, cancel, the cost
   caps per job and per key per day, and for `client_document: true`, a local model only (a hosted host stops
   the job with `stopped`).
@@ -446,9 +464,11 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   `.docx` that doesn't unpack to an unreasonable size; anything else is refused. `422` with a plain message, and
   no job. A document sent as a file alone whose file the reader can't read fails its job, rather than finishing
   with nothing found.
-- **Audit log** (`api_data/audit.jsonl`): every job, model call (model, host, tokens, cost, fingerprints), cancel,
-  feedback and review decision, and every attempt to reach another caller's job, with the caller and request ID; each line carries the previous line's hash.
-  `python -m api.audit verify` finds an edited line. Never document text, findings or comments.
+- **Audit log** (storage on: `uc15.audit_event`, append-only, a trigger refuses any change; storage off:
+  `api_data/audit.jsonl`): every job, model call (model, host, tokens, cost, fingerprints), cancel, feedback and
+  review decision, and every attempt to reach another caller's job, with the caller and request ID; each entry
+  carries the previous entry's hash. `python -m api.audit verify` checks the chain (the table with storage on).
+  Never document text, findings or comments.
 - **Errors:** `401` / `403` keys, `404`, `409`, `413` size, `422` bad body (with the problems), `429` limits, `503`
   paused or no storage; an unexpected error answers `{"error": "internal error", "request_id"}`, details only in
   the server log. Every reply has `X-Request-ID`.
@@ -466,23 +486,13 @@ python -m pytest -q tests
 ```
 
 Expect: no broken requirements; the ODBC driver in the list; every test passing.
-The tests use fakes only: no database, no network. Run them without
+The tests use fakes only: no database, no network (`tests/test_sqlserver.py` is skipped unless `UC15_TEST_DB` is set). Run them without
 `config/llm.yml` and without `LLM_MODEL` or `LLM_DETERMINISTIC=0` set, or some fail.
 
-## 4. Sharing UC-2's database while both copies exist (storage on)
+## 4. UC-2's database (history)
 
-- Both copies read the same saved model (`llm_settings`): changing it in one
-  changes it for both.
-- This copy adds seven per-call columns to `llm_usage` on first use. UC-2's copy
-  is unaffected: its insert names its columns, and the new ones are nullable.
-- The "already running" check lives in each process's memory. Don't analyse the
-  same regulation from both copies at the same time.
-- Requirement IDs (`ref_key`): this copy builds them from the regulation's own
-  sentence, and on a regulation's first run converts its stored IDs in place
-  (`requirements_rekeyed`). After that, UC-2's copy computes IDs that match
-  nothing and would re-insert every requirement, so a regulation analysed here
-  must not be analysed by UC-2's copy again. Do the first run with the same
-  model the stored rows came from; a requirement the model words differently is
-  replaced once instead of converted.
-- The Requirement / Activity tables are created by migrations that were never
-  committed to UC-2; they exist only in the live database.
+Until 2026-12-07 UC-15 saved into UC-2's database, alongside UC-2's own copy of this code. Since then it uses only its
+own database (§1): the two no longer share a saved model, usage table, requirement IDs or tables, and UC-15 never
+writes to UC-2's database. The additions UC-15 made there in November (`storage/setup.sql`) stay; they were additions
+only. UC-15's own test rows there were not carried over: the register starts empty and fills as regulations are
+analysed.

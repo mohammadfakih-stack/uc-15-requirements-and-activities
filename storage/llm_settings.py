@@ -99,7 +99,8 @@ def set_model(repo, model: str) -> None:
 def make_usage_recorder(repo, on_error: Optional[Callable[[Exception], None]] = None,
                         **context) -> Callable[[dict], None]:
     """A callback for LLMClient.on_usage. `context` (step, regulation_id,
-    version_id) is stamped on every row. Swallows its own failures: losing a
+    version_id, and job_id when given) is stamped on every row; `table` names the usage table (UC-15's own
+    database: uc15.llm_usage). Swallows its own failures: losing a
     usage row is better than losing the analysis it describes; each one is passed to
     `on_error`, so the run can report it (CHG-035)."""
     def record(u: dict) -> None:
@@ -107,18 +108,20 @@ def make_usage_recorder(repo, on_error: Optional[Callable[[Exception], None]] = 
             with repo._get_conn() as conn:
                 cur = conn.cursor()
                 record_names = [name for name, _ in _RECORD_COLUMNS]
+                table = context.get("table", "llm_usage")
+                job = [context["job_id"]] if "job_id" in context else []
                 cur.execute(
-                    "INSERT INTO llm_usage (model, provider, prompt_tokens, "
+                    f"INSERT INTO {table} (model, provider, prompt_tokens, "
                     "completion_tokens, cached_tokens, cost_usd, step, "
-                    "regulation_id, version_id, " + ", ".join(record_names) +
-                    ") VALUES (" + ",".join("?" * (9 + len(record_names))) + ")",
+                    "regulation_id, version_id, " + ", ".join(record_names) + (", job_id" if job else "") +
+                    ") VALUES (" + ",".join("?" * (9 + len(record_names) + len(job))) + ")",
                     (u.get("model"), u.get("provider"),
                      int(u.get("prompt_tokens") or 0),
                      int(u.get("completion_tokens") or 0),
                      int(u.get("cached_tokens") or 0),
                      u.get("cost"), context.get("step"),
                      context.get("regulation_id"), context.get("version_id"),
-                     *(u.get(name) for name in record_names)))
+                     *(u.get(name) for name in record_names), *job))
                 conn.commit()
         except Exception as e:
             logger.error("could not record llm usage: %s", e)

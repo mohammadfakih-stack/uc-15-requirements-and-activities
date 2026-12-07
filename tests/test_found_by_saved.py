@@ -58,7 +58,7 @@ def test_the_real_insert_sets_found_by_in_the_same_transaction_only_when_given()
     repo = MSSQLRepository({"driver": "x", "server": "x", "database": "x"})
     repo._connect = lambda *a, **k: Conn()
     repo.insert_requirement(1, 2, "REQ-1-a", "t", "d", "Article 1", [], found_by="review")
-    assert ("UPDATE Requirement SET found_by = ? WHERE requirement_id = ?", ("review", 11)) in executed
+    assert ("UPDATE uc15.Requirement SET found_by = ? WHERE requirement_id = ?", ("review", 11)) in executed
     assert Conn.commits == 1                                      # insert, span and found_by: one commit
     executed.clear()
     repo.insert_requirement(1, 2, "REQ-1-b", "t", "d", "Article 1", [])

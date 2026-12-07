@@ -1,6 +1,7 @@
-"""The part of UC-2's storage/mssql_repo.py that UC-15 uses: the connection,
-the requirement-type lookups and Requirement/Activity versioning. Copied
-unchanged; it reads and writes UC-2's database."""
+"""UC-15's register on its own database (schema uc15, storage/migrations/): the connection, the requirement-type
+lookups and Requirement/Activity versioning. It began as the part of UC-2's storage/mssql_repo.py that UC-15 used;
+since 2026-12-07 (tracker UC-15-T26) every table is UC-15's own, under the uc15 schema, and nothing here touches
+UC-2's database."""
 from contextlib import contextmanager
 from typing import Dict, List, Optional
 import threading
@@ -102,18 +103,9 @@ class MSSQLRepository:
         # "UID=None;PWD=None;" and the driver rejected the login. The failure
         # names the user "None", which reads like a missing env var rather than
         # the wrong authentication mode.
-        user = self.conn_params.get("username")
-        pwd = self.conn_params.get("password")
-        auth = (f"UID={user};PWD={pwd};" if user
-                else "Trusted_Connection=yes;")
-        conn_str = (
-    f"DRIVER={self.conn_params['driver']};"
-    f"SERVER={self.conn_params['server']};"
-    f"DATABASE={self.conn_params['database']};"
-    f"{auth}"
-    f"TrustServerCertificate=yes;"
-    f"ConnectRetryCount=3;ConnectRetryInterval=5;"
-)
+        # UC15_DB (a whole connection string) or the MSSQL_* parts: storage/db.py.
+        from storage import db
+        conn_str = db.connection_string(self.conn_params)
         last_exc = None
         for attempt in range(retries):
             try:
@@ -143,7 +135,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT name FROM RequirementType ORDER BY requirement_type_id")
+                    "SELECT name FROM uc15.RequirementType ORDER BY requirement_type_id")
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logger.error(f"Failed to fetch requirement types: {e}")
@@ -157,7 +149,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT requirement_type_id FROM RequirementType WHERE name = ?", (name,))
+                    "SELECT requirement_type_id FROM uc15.RequirementType WHERE name = ?", (name,))
                 row = cursor.fetchone()
                 return int(row[0]) if row else None
         except Exception as e:
@@ -193,7 +185,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT ref_key, requirement_id FROM Requirement WHERE regulation_id = ?",
+                    "SELECT ref_key, requirement_id FROM uc15.Requirement WHERE regulation_id = ?",
                     (regulation_id,))
                 return {row[0]: row[1] for row in cursor.fetchall()}
         except Exception as e:
@@ -211,8 +203,8 @@ class MSSQLRepository:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT r.ref_key, r.requirement_id "
-                    "FROM Requirement r "
-                    "JOIN RequirementSpan s ON s.requirement_id = r.requirement_id "
+                    "FROM uc15.Requirement r "
+                    "JOIN uc15.RequirementSpan s ON s.requirement_id = r.requirement_id "
                     "WHERE r.regulation_id = ? AND s.superseded_in_version_id IS NULL",
                     (regulation_id,))
                 return {row[0]: row[1] for row in cursor.fetchall()}
@@ -259,7 +251,7 @@ class MSSQLRepository:
         # 'created_on'" -- same failure, same fix as regulations.created_at in
         # _insert_regulation.
         req_query = """
-            INSERT INTO Requirement
+            INSERT INTO uc15.Requirement
                 (regulation_id, ref_key, title, description, source_reference,
                  source_refs, requirement_type_id, actor, nature, condition_text,
                  cross_references, disposition, disposition_reason, created_on)
@@ -267,7 +259,7 @@ class MSSQLRepository:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME())
         """
         span_query = """
-            INSERT INTO RequirementSpan (requirement_id, introduced_in_version_id)
+            INSERT INTO uc15.RequirementSpan (requirement_id, introduced_in_version_id)
             VALUES (?, ?)
         """
         try:
@@ -282,7 +274,7 @@ class MSSQLRepository:
                 requirement_id = int(cursor.fetchone()[0])
                 cursor.execute(span_query, (requirement_id, version_id))
                 if found_by:
-                    cursor.execute("UPDATE Requirement SET found_by = ? WHERE requirement_id = ?",
+                    cursor.execute("UPDATE uc15.Requirement SET found_by = ? WHERE requirement_id = ?",
                                    (_fit_column(found_by, 30, f"{what} found_by"), requirement_id))
                 conn.commit()
                 return requirement_id
@@ -300,7 +292,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "INSERT INTO RequirementSpan (requirement_id, introduced_in_version_id) "
+                    "INSERT INTO uc15.RequirementSpan (requirement_id, introduced_in_version_id) "
                     "VALUES (?, ?)",
                     (requirement_id, version_id))
                 conn.commit()
@@ -314,7 +306,7 @@ class MSSQLRepository:
         try:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
-                cursor.execute("UPDATE Requirement SET ref_key = ? WHERE requirement_id = ?",
+                cursor.execute("UPDATE uc15.Requirement SET ref_key = ? WHERE requirement_id = ?",
                                (ref_key, requirement_id))
                 conn.commit()
         except Exception as e:
@@ -329,7 +321,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "UPDATE RequirementSpan SET superseded_in_version_id = ? "
+                    "UPDATE uc15.RequirementSpan SET superseded_in_version_id = ? "
                     "WHERE requirement_id = ? AND superseded_in_version_id IS NULL",
                     (version_id, requirement_id))
                 conn.commit()
@@ -346,7 +338,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT ref_key, activity_id FROM Activity WHERE requirement_id = ?",
+                    "SELECT ref_key, activity_id FROM uc15.Activity WHERE requirement_id = ?",
                     (requirement_id,))
                 return {row[0]: row[1] for row in cursor.fetchall()}
         except Exception as e:
@@ -364,8 +356,8 @@ class MSSQLRepository:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT a.ref_key, a.activity_id "
-                    "FROM Activity a "
-                    "JOIN ActivitySpan s ON s.activity_id = a.activity_id "
+                    "FROM uc15.Activity a "
+                    "JOIN uc15.ActivitySpan s ON s.activity_id = a.activity_id "
                     "WHERE a.requirement_id = ? AND s.superseded_in_version_id IS NULL",
                     (requirement_id,))
                 return {row[0]: row[1] for row in cursor.fetchall()}
@@ -382,8 +374,8 @@ class MSSQLRepository:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT a.activity_id "
-                    "FROM Activity a "
-                    "JOIN ActivitySpan s ON s.activity_id = a.activity_id "
+                    "FROM uc15.Activity a "
+                    "JOIN uc15.ActivitySpan s ON s.activity_id = a.activity_id "
                     "WHERE a.requirement_id = ? AND s.superseded_in_version_id IS NULL",
                     (requirement_id,))
                 return [row[0] for row in cursor.fetchall()]
@@ -414,14 +406,14 @@ class MSSQLRepository:
         suggested_activity_type = _fit_column(suggested_activity_type, 200,
                                               f"{what} suggested_activity_type")
         act_query = """
-            INSERT INTO Activity
+            INSERT INTO uc15.Activity
                 (requirement_id, ref_key, title, description, suggested_department, frequency,
                  frequency_type, priority, evidence_expected, suggested_activity_type, created_on)
             OUTPUT INSERTED.activity_id
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, SYSDATETIME())
         """
         span_query = """
-            INSERT INTO ActivitySpan (activity_id, introduced_in_version_id)
+            INSERT INTO uc15.ActivitySpan (activity_id, introduced_in_version_id)
             VALUES (?, ?)
         """
         try:
@@ -445,7 +437,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "INSERT INTO ActivitySpan (activity_id, introduced_in_version_id) "
+                    "INSERT INTO uc15.ActivitySpan (activity_id, introduced_in_version_id) "
                     "VALUES (?, ?)",
                     (activity_id, version_id))
                 conn.commit()
@@ -461,7 +453,7 @@ class MSSQLRepository:
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "UPDATE ActivitySpan SET superseded_in_version_id = ? "
+                    "UPDATE uc15.ActivitySpan SET superseded_in_version_id = ? "
                     "WHERE activity_id = ? AND superseded_in_version_id IS NULL",
                     (version_id, activity_id))
                 conn.commit()
@@ -490,10 +482,10 @@ class MSSQLRepository:
             return True
 
     def add_requirement_review_reasons(self, requirement_id: int, reasons: List[str]) -> bool:
-        return self._add_review_reasons("Requirement", "requirement_id", requirement_id, reasons)
+        return self._add_review_reasons("uc15.Requirement", "requirement_id", requirement_id, reasons)
 
     def add_activity_review_reasons(self, activity_id: int, reasons: List[str]) -> bool:
-        return self._add_review_reasons("Activity", "activity_id", activity_id, reasons)
+        return self._add_review_reasons("uc15.Activity", "activity_id", activity_id, reasons)
 
     def raise_review_flag(self, regulation_id: int, version_id: int, document: str, section: str,
                           check_name: str, detail: str) -> bool:
@@ -505,8 +497,8 @@ class MSSQLRepository:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT INTO RegulationReviewFlag (regulation_id, version_id, document, section, check_name, detail) "
-                "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM RegulationReviewFlag WHERE "
+                "INSERT INTO uc15.RegulationReviewFlag (regulation_id, version_id, document, section, check_name, detail) "
+                "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM uc15.RegulationReviewFlag WHERE "
                 "regulation_id = ? AND document = ? AND section = ? AND check_name = ? AND cleared_at IS NULL)",
                 (regulation_id, version_id, document, section, check_name, detail,
                  regulation_id, document, section, check_name))
@@ -522,7 +514,7 @@ class MSSQLRepository:
         """The sentence keys recorded as legitimately giving no requirement for this regulation."""
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT sentence_key FROM SentenceWithoutRequirement WHERE regulation_id = ?",
+            cursor.execute("SELECT sentence_key FROM uc15.SentenceWithoutRequirement WHERE regulation_id = ?",
                            (regulation_id,))
             return {row[0].strip() for row in cursor.fetchall()}
 
@@ -532,8 +524,8 @@ class MSSQLRepository:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT INTO SentenceWithoutRequirement (regulation_id, version_id, sentence_key, reason) "
-                "SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM SentenceWithoutRequirement "
+                "INSERT INTO uc15.SentenceWithoutRequirement (regulation_id, version_id, sentence_key, reason) "
+                "SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM uc15.SentenceWithoutRequirement "
                 "WHERE regulation_id = ? AND sentence_key = ?)",
                 (regulation_id, version_id, sentence_key, _fit_column(reason, 300, "reason"),
                  regulation_id, sentence_key))
@@ -554,7 +546,7 @@ class MSSQLRepository:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT INTO RequirementFeedback (regulation_id, ref_key, client, person, kind, value, comment, "
+                "INSERT INTO uc15.RequirementFeedback (regulation_id, ref_key, client, person, kind, value, comment, "
                 "comment_flag) OUTPUT INSERTED.feedback_id VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (regulation_id, ref_key, _fit_column(client, 200, "client"), _fit_column(person, 200, "person"),
                  kind, value, _fit_column(comment, 1000, "comment"), _fit_column(comment_flag, 400, "comment_flag")))
@@ -565,7 +557,7 @@ class MSSQLRepository:
     def _feedback(self, where: str, params: tuple) -> List[dict]:
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute(f"SELECT {', '.join(self._FEEDBACK_COLUMNS)} FROM RequirementFeedback WHERE {where} "
+            cursor.execute(f"SELECT {', '.join(self._FEEDBACK_COLUMNS)} FROM uc15.RequirementFeedback WHERE {where} "
                            "ORDER BY feedback_id", params)
             return [dict(zip(self._FEEDBACK_COLUMNS, row)) for row in cursor.fetchall()]
 
@@ -581,7 +573,7 @@ class MSSQLRepository:
             where, params = where + " AND regulation_id = ?", params + [regulation_id]
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute(f"SELECT TOP (?) {', '.join(self._FEEDBACK_COLUMNS)} FROM RequirementFeedback "
+            cursor.execute(f"SELECT TOP (?) {', '.join(self._FEEDBACK_COLUMNS)} FROM uc15.RequirementFeedback "
                            f"WHERE {where} ORDER BY feedback_id", [limit] + params)
             return [dict(zip(self._FEEDBACK_COLUMNS, row)) for row in cursor.fetchall()]
 
@@ -593,7 +585,7 @@ class MSSQLRepository:
         """A reviewer's decision: status accepted / rejected, scope client / general. True if the row exists."""
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE RequirementFeedback SET status = ?, scope = ?, reviewed_by = ?, "
+            cursor.execute("UPDATE uc15.RequirementFeedback SET status = ?, scope = ?, reviewed_by = ?, "
                            "reviewed_at = SYSDATETIME() WHERE feedback_id = ?",
                            (status, scope, _fit_column(reviewer, 200, "reviewed_by"), feedback_id))
             found = cursor.rowcount == 1
@@ -608,7 +600,7 @@ class MSSQLRepository:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "UPDATE Requirement SET disposition = ?, nature = ?, requirement_type_id = COALESCE(?, requirement_type_id), "
+                "UPDATE uc15.Requirement SET disposition = ?, nature = ?, requirement_type_id = COALESCE(?, requirement_type_id), "
                 "disposition_reason = ?, updated_on = SYSDATETIME() WHERE requirement_id = ?",
                 (disposition or None, nature or None, type_id,
                  _fit_column(disposition_reason, 1000, "disposition_reason") or None, requirement_id))
@@ -622,8 +614,8 @@ class MSSQLRepository:
             for i in range(0, len(requirement_ids), 500):
                 chunk = requirement_ids[i:i + 500]
                 cursor.execute(
-                    "SELECT r.requirement_id, r.disposition, t.name, r.pending_labels FROM Requirement r "
-                    "LEFT JOIN RequirementType t ON t.requirement_type_id = r.requirement_type_id WHERE r.requirement_id IN (%s)"
+                    "SELECT r.requirement_id, r.disposition, t.name, r.pending_labels FROM uc15.Requirement r "
+                    "LEFT JOIN uc15.RequirementType t ON t.requirement_type_id = r.requirement_type_id WHERE r.requirement_id IN (%s)"
                     % ",".join("?" * len(chunk)), tuple(chunk))
                 out.update({row[0]: {"disposition": row[1] or "", "requirement_type": row[2] or "",
                                      "pending_labels": row[3]} for row in cursor.fetchall()})
@@ -633,7 +625,7 @@ class MSSQLRepository:
         """The label a run proposed (JSON), or None to clear it (CHG-034)."""
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE Requirement SET pending_labels = ? WHERE requirement_id = ?",
+            cursor.execute("UPDATE uc15.Requirement SET pending_labels = ? WHERE requirement_id = ?",
                            (_fit_column(pending, 400, "pending_labels"), requirement_id))
             conn.commit()
 
@@ -641,7 +633,7 @@ class MSSQLRepository:
         """An accepted general correction to a stored activity's frequency type or priority."""
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE Activity SET frequency_type = COALESCE(?, frequency_type), "
+            cursor.execute("UPDATE uc15.Activity SET frequency_type = COALESCE(?, frequency_type), "
                            "priority = COALESCE(?, priority), updated_on = SYSDATETIME() WHERE activity_id = ?",
                            (frequency_type, priority, activity_id))
             conn.commit()
@@ -653,7 +645,7 @@ class MSSQLRepository:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT TOP (?) f.feedback_id, f.regulation_id, f.kind, f.value, r.description "
-                "FROM RequirementFeedback f LEFT JOIN Requirement r ON r.ref_key = f.ref_key "
+                "FROM uc15.RequirementFeedback f LEFT JOIN uc15.Requirement r ON r.ref_key = f.ref_key "
                 "WHERE f.scope = 'general' AND f.status = 'accepted' "
                 "ORDER BY CASE WHEN f.regulation_id = ? THEN 0 ELSE 1 END, f.reviewed_at DESC",
                 (limit, regulation_id))
@@ -667,7 +659,7 @@ class MSSQLRepository:
             cursor = conn.cursor()
             for i in range(0, len(requirement_ids), 500):
                 chunk = requirement_ids[i:i + 500]
-                cursor.execute("SELECT requirement_id, description FROM Requirement WHERE requirement_id IN (%s)"
+                cursor.execute("SELECT requirement_id, description FROM uc15.Requirement WHERE requirement_id IN (%s)"
                                % ",".join("?" * len(chunk)), tuple(chunk))
                 out.update({row[0]: row[1] or "" for row in cursor.fetchall()})
         return out

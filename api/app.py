@@ -6,7 +6,7 @@
     POST /v1/analyses/upload            service     the same from a form: PDF / Word files (`files`, optional
                                                     `previous_files`) and the other fields as JSON (`request`)
     GET  /v1/analyses?archived=         service     the caller's own analyses, one row per regulation with its
-                                                    earlier versions (not paged; results are kept for days)
+                                                    earlier versions (not paged)
     GET  /v1/analyses/activity          service     the caller's analyses that ended in the last 7 days, at most 30
     POST /v1/analyses/{job_id}/archive | /restore   hide an ended analysis from the list, or show it again
     GET  /v1/analyses/{job_id}          its caller  state, cost, and the result with its AI disclosure when done
@@ -50,7 +50,7 @@ import uc15
 from api import export as exports
 from api import upload_guard
 from api import settings as api_settings
-from api.audit import AuditLog
+from api.audit import AuditLog, AuditTable
 from api.jobs import JobStore, now as _now
 from api.keys import Caller, KeyRing, Viewer
 from api.runner import Runner
@@ -227,8 +227,13 @@ class _RateLimit:
 # ----------------------------------------------------------------------------------------------------------- app --
 def create_app(overrides: Optional[dict] = None) -> FastAPI:
     s = api_settings.load(overrides)
-    store = JobStore(s["data_dir"])
-    audit = AuditLog(f"{s['data_dir']}/audit.jsonl")
+    stored = uc15.storage_enabled()
+    if stored:          # UC-15's own database: jobs, results (kept), audit and register (tracker UC-15-T26)
+        from api.jobs_sqlserver import SqlJobStore
+        from storage import db
+        store, audit = SqlJobStore(db.params()), AuditTable(db.params())
+    else:               # development and tests: the local job file and audit file, no register
+        store, audit = JobStore(s["data_dir"]), AuditLog(f"{s['data_dir']}/audit.jsonl")
     keys = KeyRing(s["keys_file"])
     runner = Runner(store, audit, s)
     limiter = _RateLimit(int(s["requests_per_minute"]))
@@ -431,8 +436,23 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                 raise HTTPException(422, "this Idempotency-Key was used with a different request")
             return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}", "repeated": True}
         meta = {k: getattr(body, k) for k in ("document_title", "regulator", "reference", "publication_date")}
-        common = dict(requirement_types=body.requirement_types, regulation_id=body.regulation_id,
-                      version_id=body.version_id, previous_documents=previous, reanalyse=body.reanalyse,
+        regulation_id, version_id = body.regulation_id, body.version_id
+        if stored:      # the register needs a regulation and version: the library's, or UC-15's own for an upload
+            try:
+                regulation_id, version_id = uc15.open_storage().record_source(
+                    body.regulation_id, body.version_id, _fingerprint([d.model_dump() for d in body.documents]),
+                    title=body.document_title, regulator=body.regulator, reference=body.reference,
+                    publication_date=body.publication_date)
+            except ValueError as e:                    # a version that belongs to another regulation
+                store.finish(job["job_id"], "failed", error=str(e)[:300])
+                raise HTTPException(422, str(e))
+            except Exception:
+                log.exception("[request=%s] the regulation could not be recorded", request.state.request_id)
+                store.finish(job["job_id"], "failed", error="the database did not answer")
+                raise HTTPException(503, "the database did not answer; try again")
+            store.set_saved(job["job_id"], regulation_id, version_id)
+        common = dict(requirement_types=body.requirement_types, regulation_id=regulation_id,
+                      version_id=version_id, previous_documents=previous, reanalyse=body.reanalyse,
                       **meta)
 
         def work(hooks: dict) -> dict:

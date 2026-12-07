@@ -1,9 +1,10 @@
 """UC-15's starting point (CHG-006).
 
-Storage is off unless config/uc15.yml sets `storage: {enabled: true}`. On: the saved
-model is used, every LLM call is recorded, and analyze() saves requirements and
-activities, versioned, in UC-2's database (MSSQL_* in .env). Off: nothing is read
-or stored, and no database or ODBC driver is needed.
+Storage is off unless config/uc15.yml sets `storage: {enabled: true}`. On: every LLM
+call is recorded, and analyze() saves requirements and activities, versioned, in
+UC-15's own SQL Server database (UC15_DB or MSSQL_* in .env; storage/migrate.py makes
+it). Off: nothing is read or stored, and no database or ODBC driver is needed.
+Models always come from config/llm.yml.
 
     import uc15
     result = uc15.analyze([{"source_document": "main_body", "text": text}],
