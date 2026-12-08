@@ -644,6 +644,24 @@ def test_the_list_has_one_row_per_regulation_with_its_earlier_versions(env):
         "UC-2's analysis"]
 
 
+def test_each_list_row_carries_its_counts_and_older_jobs_get_theirs_once(env):
+    c = env["make"](analysis_roles=[ANALYST])
+    store = c.app.state.store
+    counts = {"requirements": 120, "by_disposition": {"OBL": 40, "DEF": 40, "INFO": 40},
+              "activities_needed": 60, "needs_review": 12, "flagged_sections": 1, "failed": 0}
+    done = _stored_job(c)
+    assert json.loads(store.get(done)["summary"]) == counts                     # saved when the job finished
+    older = _stored_job(c)
+    store._q("UPDATE jobs SET summary = NULL WHERE job_id = ?", (older,))       # finished before counts were saved
+    failed = _job(c, "KYC rules", regulation_id=9, state="failed")
+    expired = _job(c, "One-off upload", ended_days_ago=8)
+    rows = {r["job_id"]: r for r in c.get("/v1/analyses", headers=P(env, "ali")).json()["analyses"]}
+    assert rows[done]["summary"] == rows[older]["summary"] == counts
+    assert json.loads(store.get(older)["summary"]) == counts                    # filled in once, kept
+    assert rows[failed]["summary"] is None and rows[expired]["summary"] is None  # no result, or no longer there
+    assert c.get(f"/v1/analyses/{done}", headers=P(env, "ali")).json()["summary"] == counts   # same as the job view
+
+
 def test_archive_hides_an_ended_analysis_and_restore_brings_it_back(env):
     c = env["make"](analysis_roles=[ANALYST])
     kept, hidden = _job(c, "Kept"), _job(c, "Hidden")

@@ -56,7 +56,7 @@ from api import export as exports
 from api import upload_guard
 from api import settings as api_settings
 from api.audit import AuditLog, AuditTable
-from api.jobs import JobStore, now as _now
+from api.jobs import JobStore, now as _now, summarise as _summary
 from api.keys import Caller, KeyRing, Viewer
 from api.runner import Runner
 
@@ -179,6 +179,8 @@ def _list_row(job: dict) -> dict:
     row = JobStore.public(job)
     row["result"] = ("available" if job["has_result"] else "deleted") if job["state"] == "done" else None
     row["archived"] = {"at": job["archived_at"], "by": job["archived_by"]} if job["archived_at"] else None
+    # the counts of a finished analysis whose result is still there (B2), so a list needs no job-view reads
+    row["summary"] = json.loads(job["summary"]) if row["result"] == "available" and job.get("summary") else None
     return row
 
 
@@ -197,17 +199,6 @@ def _by_regulation(jobs: list) -> list:
         if key is not None:
             seen[key] = row
     return rows
-
-
-def _summary(result: dict) -> dict:
-    """Counts for a person's job view: the lists themselves come from the paged reads."""
-    requirements = result.get("requirements") or []
-    return {"requirements": len(requirements),
-            "by_disposition": dict(collections.Counter(r.get("disposition") for r in requirements)),
-            "activities_needed": sum(1 for a in result.get("activities") or [] if a.get("activity_needed")),
-            "needs_review": sum(1 for r in requirements if r.get("needs_manual_review")),
-            "flagged_sections": len(result.get("flagged_sections") or []),
-            "failed": len(result.get("failed") or [])}
 
 
 def _page(rows: list, page: int, size: int) -> dict:
@@ -478,7 +469,15 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
     @app.get("/v1/analyses")
     def list_analyses(archived: bool = False, who: Caller = Depends(role("service"))):
         purge()
-        return {"archived": archived, "analyses": _by_regulation(store.owned(who.name, who.user, archived))}
+        jobs = store.owned(who.name, who.user, archived)
+        for job in jobs:                                   # finished before counts were saved: fill them in once
+            if job["state"] == "done" and job["has_result"] and not job.get("summary"):
+                result = store.result(job["job_id"])
+                if result is not None:
+                    counts = _summary(result)
+                    store.set_summary(job["job_id"], counts)
+                    job["summary"] = json.dumps(counts)
+        return {"archived": archived, "analyses": _by_regulation(jobs)}
 
     @app.get("/v1/analyses/activity")
     def recent_activity(who: Caller = Depends(role("service"))):

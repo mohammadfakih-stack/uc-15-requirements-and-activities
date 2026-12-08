@@ -16,14 +16,14 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
-from api.jobs import JobStore, _LABELS
+from api.jobs import JobStore, _LABELS, _summary_json
 
 # The SQLite store's columns, in its order, so rows look the same to the API.
 _COLUMNS = ("job_id", "caller", "submitted_by", "kind", "state", "idempotency_key", "input_sha256", "regulation_id",
             "request_id", "created_at", "started_at", "finished_at", "collected_at", "cost_usd", "model_calls",
             "cancel_requested", "status", "error", "result", "title", "regulator", "reference", "version_id",
             "archived_at", "archived_by", "step", "progress_done", "progress_total", "saved_regulation_id",
-            "saved_version_id")
+            "saved_version_id", "summary")
 _TIMES = {"created_at", "started_at", "finished_at", "collected_at", "archived_at"}
 _LIST_COLUMNS = tuple(c for c in _COLUMNS if c != "result")
 
@@ -200,10 +200,14 @@ class SqlJobStore:
 
     def finish(self, job_id: str, state: str, status: Optional[str] = None, error: Optional[str] = None,
                result: Optional[dict] = None) -> None:
-        self._run("UPDATE uc15.job SET state = ?, status = ?, error = ?, result = ?, finished_at = SYSUTCDATETIME() "
-                  "WHERE job_id = ?",
+        self._run("UPDATE uc15.job SET state = ?, status = ?, error = ?, result = ?, summary = ?, "
+                  "finished_at = SYSUTCDATETIME() WHERE job_id = ?",
                   (state, status, (error or None) and error[:400],
-                   json.dumps(result, ensure_ascii=False, default=str) if result is not None else None, job_id))
+                   json.dumps(result, ensure_ascii=False, default=str) if result is not None else None,
+                   _summary_json(result), job_id))
+
+    def set_summary(self, job_id: str, summary: dict) -> None:
+        self._run("UPDATE uc15.job SET summary = ? WHERE job_id = ?", (json.dumps(summary, ensure_ascii=False), job_id))
 
     def request_cancel(self, job_id: str) -> str:
         with self._connect() as conn:

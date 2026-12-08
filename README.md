@@ -448,7 +448,9 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   optional `on_progress(step, done, total)` hook (`processor/progress.py`); without the hook nothing changes.
 - **Listing analyses:** `GET /v1/analyses?archived=` lists the caller's own analyses, one row per regulation with
   its earlier versions under `versions`, newest first, each marked `result: available` or `deleted` (job rows
-  outlive their results). Not paged. `GET /v1/analyses/activity` gives those that ended in the last 7 days, at most
+  outlive their results), with `summary`: the same counts as the job view while the result is there, else `null`
+  (saved with the result; older jobs get theirs the first time they're listed; migration `002_job_summary`). Not
+  paged. `GET /v1/analyses/activity` gives those that ended in the last 7 days, at most
   30, for a notification bell. `POST /v1/analyses/{id}/archive` and `/restore` hide an ended analysis from the
   list or show it again; both are audited. Jobs keep their title, regulator, reference and version ID for the list.
 - **Jobs**, storage on: kept in `uc15.job` in UC-15's own database (`api/jobs_sqlserver.py`), with each key's

@@ -4,6 +4,7 @@ and the caller sends it again. Results contain document text, so they are delete
 machine caller's job `collected_grace_minutes` after first collected.
 
 Serves one service process. Several copies behind a load balancer need a shared store with the same methods."""
+import collections
 import json
 import os
 import secrets
@@ -66,10 +67,26 @@ _PUBLIC = ("job_id", "submitted_by", "kind", "state", "title", "regulator", "ref
 # columns added after the first release, with their types: _upgrade() adds any an older job file lacks
 _ADDED = {"submitted_by": "TEXT", "title": "TEXT", "regulator": "TEXT", "reference": "TEXT", "version_id": "INTEGER",
           "archived_at": "TEXT", "archived_by": "TEXT", "step": "TEXT", "progress_done": "INTEGER",
-          "progress_total": "INTEGER"}
+          "progress_total": "INTEGER", "summary": "TEXT"}
 _LABELS = ("title", "regulator", "reference", "version_id")
 # a job row without its result (the list never loads document text), and whether the result is still stored
 _ROW = "caller, " + ", ".join(dict.fromkeys(_PUBLIC + tuple(_ADDED))) + ", result IS NOT NULL AS has_result"
+
+
+def summarise(result: dict) -> dict:
+    """A finished result's counts, as a person's job view and each row of the analyses list show them (saved with the
+    result when the job finishes, so the list needs no result reads; plan item B2)."""
+    requirements = result.get("requirements") or []
+    return {"requirements": len(requirements),
+            "by_disposition": dict(collections.Counter(r.get("disposition") for r in requirements)),
+            "activities_needed": sum(1 for a in result.get("activities") or [] if a.get("activity_needed")),
+            "needs_review": sum(1 for r in requirements if r.get("needs_manual_review")),
+            "flagged_sections": len(result.get("flagged_sections") or []),
+            "failed": len(result.get("failed") or [])}
+
+
+def _summary_json(result: Optional[dict]) -> Optional[str]:
+    return json.dumps(summarise(result), ensure_ascii=False, default=str) if result is not None else None
 
 
 def now() -> str:
@@ -188,9 +205,14 @@ class JobStore:
 
     def finish(self, job_id: str, state: str, status: Optional[str] = None, error: Optional[str] = None,
                result: Optional[dict] = None) -> None:
-        self._q("UPDATE jobs SET state = ?, status = ?, error = ?, result = ?, finished_at = ? WHERE job_id = ?",
+        self._q("UPDATE jobs SET state = ?, status = ?, error = ?, result = ?, summary = ?, finished_at = ? "
+                "WHERE job_id = ?",
                 (state, status, error, json.dumps(result, ensure_ascii=False, default=str) if result is not None
-                 else None, now(), job_id))
+                 else None, _summary_json(result), now(), job_id))
+
+    def set_summary(self, job_id: str, summary: dict) -> None:
+        """Counts for a job finished before they were saved with the result (filled in once, by the list)."""
+        self._q("UPDATE jobs SET summary = ? WHERE job_id = ?", (json.dumps(summary, ensure_ascii=False), job_id))
 
     def request_cancel(self, job_id: str) -> str:
         """Marks the job; a queued one is cancelled at once, a running one stops before its next model call.
