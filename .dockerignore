@@ -1,0 +1,23 @@
+# Only code goes into the image: no secrets, venv, job data, caches or tests
+.env
+.env.*
+*.pem
+*.key
+config/*.yml
+!config/*.example.yml
+config/api_keys.yml
+venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+api_data/
+.reader_cache/
+output/
+logs/
+*.log
+tests/
+docs/
+.git/
+.vscode/
+.idea/

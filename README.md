@@ -489,6 +489,17 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 - Library hook behind it: `analyze(..., hooks={"before_call": f, "on_usage": g})`; `before_call(client)` may raise
   `processor.llm_client.RunStopped`, which stops the whole run.
 
+### Docker image
+
+`Dockerfile` builds the API as a Linux image: Python 3.14, ODBC Driver 18, torch from the CPU index, the similarity
+model baked in, an ordinary user, the API on port 8015. Only code goes in (`.dockerignore`): no `.env`,
+`config/*.yml`, API keys, job data or tests.
+- Run it with the suite gateway's `docker/compose.uc15.yml` (compliance-suite-gateway, README "Run in Docker"). It
+  mounts this checkout's `.env` and `config/` read-only, and sets `UC15_DB` to a SQL login (`uc15_app`, read, write
+  and execute on `uc15` only), because a Linux container can't use Windows sign-in.
+- The database must already be migrated (`storage/migrate.py`, run with a login that may create tables).
+- The API's own port isn't published: callers go through the gateway, with the `gateway` key in its `secrets.conf`.
+
 ## 3. Verify a new install
 
 ```
