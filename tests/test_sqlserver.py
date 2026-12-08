@@ -5,7 +5,7 @@ an ODBC connection string to a database `python -m storage.migrate --database uc
 
 Checks: the migration re-runs harmlessly; both job stores give the same answers; results are kept (no purge); the
 audit chain in uc15.audit_event and its append-only trigger; the regulation and version IDs for library records and
-uploads; the register's save round trip; a whole API run on SQL Server, and a restart. Fake model, no AI calls.
+uploads; the register's save round trip and its reads (B1); a whole API run on SQL Server, and a restart. Fake model, no AI calls.
 Each run uses its own callers and regulation IDs, so runs never see each other's rows."""
 import json
 import os
@@ -217,6 +217,64 @@ def test_a_saved_analysis_lands_in_the_register_with_its_usage(storage_on, provi
     assert again["save"]["requirements_inserted"] == 0                   # the same text: nothing new
 
 
+def test_the_register_reads_current_rows_with_filters_and_paging(storage_on, provider):
+    from storage.register import RegisterReader
+    s = uc15.open_storage()
+    tag = secrets.token_hex(4)
+    reg, ver = s.record_source(_reg_id(), _reg_id(), secrets.token_hex(32), title=f"Register read {tag}",
+                               regulator=f"Reg {tag}")
+    docs = [{"source_document": "main_body", "text": TEXT + " The bank shall train its staff every year."}]
+    out = uc15.analyze(docs, regulation_id=reg, version_id=ver, document_title="Register read")
+    saved = _sql("SELECT r.requirement_id FROM uc15.Requirement r WHERE r.regulation_id = ? ORDER BY 1", (reg,))
+    assert len(saved) == len(out["requirements"]) >= 3
+    _, ver2 = s.record_source(reg, _reg_id(), secrets.token_hex(32), title=f"Register read {tag}")
+    gone = saved[0][0]                                     # one requirement superseded by a later version
+    _sql("UPDATE uc15.RequirementSpan SET superseded_in_version_id = ? WHERE requirement_id = ?", (ver2, gone), None)
+    up, _ = s.record_source(None, None, secrets.token_hex(32), title=f"Upload read {tag}")
+
+    reader = RegisterReader(PARAMS)
+    page = reader.requirements({"regulation_id": reg}, 1, 50)
+    ids = [r["requirement_id"] for r in page["items"]]
+    assert page["total"] == len(saved) - 1 and gone not in ids and ids == sorted(ids)
+    first = page["items"][0]
+    assert first["regulation_title"] == f"Register read {tag}" and first["regulator"] == f"Reg {tag}"
+    assert first["regulation_source"] == "library" and first["introduced_in_version_id"] == ver
+    assert isinstance(first["review_reasons"], list) and first["needs_review"] == bool(first["review_reasons"])
+    with_activity = [r for r in page["items"] if r["activity"]]
+    assert with_activity and all(r["activity_count"] >= 1 for r in with_activity)
+    assert reader.requirements({"regulation_id": reg}, 2, 1)["items"][0]["requirement_id"] == ids[1]
+    assert reader.requirements({"regulator": f"Reg {tag}"}, 1, 50)["total"] == page["total"]
+    assert reader.requirements({"regulation_id": reg, "source": "upload"}, 1, 50)["total"] == 0
+    word = first["title"].split()[0]
+    assert reader.requirements({"regulation_id": reg, "q": word}, 1, 50)["total"] >= 1
+    assert reader.requirements({"regulation_id": reg, "q": "%"}, 1, 50)["total"] == 0   # a literal %, not "all"
+    assert reader.requirements({"regulation_id": reg, "q": "_"}, 1, 50)["total"] == 0
+    if first["type"]:
+        assert all(r["type"] == first["type"] for r in
+                   reader.requirements({"regulation_id": reg, "type": first["type"]}, 1, 50)["items"])
+    flagged = reader.requirements({"regulation_id": reg, "review": True}, 1, 50)["total"]
+    assert flagged + reader.requirements({"regulation_id": reg, "review": False}, 1, 50)["total"] == page["total"]
+
+    old = reader.requirement(gone)
+    assert old["current"] is False and old["superseded_in_version_id"] == ver2
+    one = reader.requirement(ids[0])
+    assert one["current"] is True and isinstance(one["cross_references"], list)
+    assert reader.requirement(-1) is None
+
+    acts = reader.activities({"regulation_id": reg}, 1, 50)
+    assert acts["total"] == sum(r["activity_count"] for r in page["items"]) > 0
+    assert all(a["requirement_id"] in ids for a in acts["items"])         # none under the superseded requirement
+    a = acts["items"][0]
+    if a["priority"]:
+        assert reader.activities({"regulation_id": reg, "priority": a["priority"]}, 1, 50)["total"] >= 1
+
+    values = reader.filter_values()
+    mine = next(r for r in values["regulations"] if r["regulation_id"] == reg)
+    assert mine["requirements"] == page["total"] and mine["activities"] == acts["total"]
+    assert f"Reg {tag}" in values["regulators"]
+    assert up not in {r["regulation_id"] for r in values["regulations"]}   # nothing saved under it yet
+
+
 # ---------------------------------------------------------------------------------------------------- the API --
 def test_an_api_run_on_sql_server_keeps_its_result_audit_and_register(storage_on, provider, tmp_path):
     from fastapi.testclient import TestClient
@@ -262,6 +320,16 @@ def test_an_api_run_on_sql_server_keeps_its_result_audit_and_register(storage_on
     assert client.post(f"/v1/analyses/{lib}/archive", headers=h).status_code == 200
     assert lib not in {r["job_id"] for r in client.get("/v1/analyses", headers=h).json()["analyses"]}
     assert client.post(f"/v1/analyses/{lib}/restore", headers=h).status_code == 200
+    for job_id, (r, _) in saved.items():                                # the register links each to its analysis
+        rows = client.get("/v1/register/requirements", headers=h, params={"regulation_id": r}).json()
+        assert rows["total"] > 0 and all(i["job_id"] == job_id for i in rows["items"]), rows
+    up_rows = client.get("/v1/register/requirements", headers=h,
+                         params={"regulation_id": saved[up][0], "source": "upload"}).json()
+    assert up_rows["total"] > 0 and up_rows["items"][0]["regulation_source"] == "upload"
+    other = keys_mod.add(keyfile, name + "x", "service", None)           # another caller: rows yes, link no
+    rows = client.get("/v1/register/requirements", headers={"Authorization": f"Bearer {other}"},
+                      params={"regulation_id": reg}).json()
+    assert rows["total"] > 0 and all(i["job_id"] is None for i in rows["items"])
     client.close()
     again = make()                                                     # a restart: the history is all still there
     assert {r["job_id"] for r in again.get("/v1/analyses", headers=h).json()["analyses"]} >= {lib, up}

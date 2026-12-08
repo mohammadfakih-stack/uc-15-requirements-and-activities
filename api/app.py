@@ -16,6 +16,10 @@
                                         its caller  a finished result as a file, with the AI notice (api/export.py)
                                         its caller  a finished result in pages of 50 ({total, page, size, items}),
                                                     one requirement with its source text, flags, section status
+    GET  /v1/register/requirements[/{id}] | /activities | /filters
+                                        service     the Requirement and Activity Register: every current requirement
+                                                    and activity across analysed regulations, paged and filtered,
+                                                    each with the caller's own latest analysis (storage on; B1)
     POST /v1/feedback                   client      a client's corrections; the client comes from the key
     GET  /v1/feedback                   reviewer    the review queue (storage on)
     POST /v1/feedback/{id}/review       reviewer    accept / reject, scope client / general; the reviewer is the key
@@ -231,9 +235,11 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
     if stored:          # UC-15's own database: jobs, results (kept), audit and register (tracker UC-15-T26)
         from api.jobs_sqlserver import SqlJobStore
         from storage import db
-        store, audit = SqlJobStore(db.params()), AuditTable(db.params())
+        from storage.register import RegisterReader
+        store, audit, register = SqlJobStore(db.params()), AuditTable(db.params()), RegisterReader(db.params())
     else:               # development and tests: the local job file and audit file, no register
         store, audit = JobStore(s["data_dir"]), AuditLog(f"{s['data_dir']}/audit.jsonl")
+        register = None
     keys = KeyRing(s["keys_file"])
     runner = Runner(store, audit, s)
     limiter = _RateLimit(int(s["requests_per_minute"]))
@@ -630,6 +636,60 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                     request_id=request.state.request_id,
                     state=state)
         return store.public(store.get(job_id))
+
+    # ---------------------------------------------------------------------------------------------------------- #
+    # The register (suite plan B1, tracker UC-15-T28): read-only, everyone the analysis routes let in (a regulation's
+    # requirements aren't one person's); `job_id` is the caller's own latest analysis of the regulation, or None.
+    def reader():
+        if register is None:
+            raise HTTPException(503, "the register needs storage on (config/uc15.yml storage.enabled)")
+        return register
+
+    def linked(rows: list, who: Caller) -> list:
+        from storage.register import job_ids
+        return job_ids(rows, store.latest_saved(who.name, who.user, {r.get("regulation_id") for r in rows}))
+
+    Text = Optional[str]
+    Disposition = Optional[Literal["OBL", "COND", "REG", "DEF", "INFO"]]
+    Nature = Optional[Literal["mandatory", "prohibition", "conditional", "discretionary", "definition",
+                              "informational"]]
+    FrequencyType = Optional[Literal["One-Time", "Recurring", "Event-Driven"]]
+    Source = Optional[Literal["library", "upload"]]
+
+    @app.get("/v1/register/requirements")
+    def register_requirements(page: int = Query(1, ge=1), size: int = Query(PAGE, ge=1, le=MAX_PAGE),
+                              regulation_id: Optional[int] = None, regulator: Text = Query(None, max_length=300),
+                              source: Source = None, type: Text = Query(None, max_length=100),
+                              disposition: Disposition = None, nature: Nature = None, review: Optional[bool] = None,
+                              q: Text = Query(None, max_length=200), who: Caller = Depends(role("service"))):
+        out = reader().requirements({"regulation_id": regulation_id, "regulator": regulator, "source": source,
+                                     "type": type, "disposition": disposition, "nature": nature, "review": review,
+                                     "q": (q or "").strip() or None}, page, size)
+        linked(out["items"], who)
+        return out
+
+    @app.get("/v1/register/requirements/{requirement_id}")
+    def register_requirement(requirement_id: int, who: Caller = Depends(role("service"))):
+        found = reader().requirement(requirement_id)
+        if found is None:
+            raise HTTPException(404, "no such requirement")
+        return linked([found], who)[0]
+
+    @app.get("/v1/register/activities")
+    def register_activities(page: int = Query(1, ge=1), size: int = Query(PAGE, ge=1, le=MAX_PAGE),
+                            regulation_id: Optional[int] = None, regulator: Text = Query(None, max_length=300),
+                            source: Source = None, priority: Text = Query(None, max_length=50),
+                            frequency_type: FrequencyType = None, department: Text = Query(None, max_length=255),
+                            q: Text = Query(None, max_length=200), who: Caller = Depends(role("service"))):
+        out = reader().activities({"regulation_id": regulation_id, "regulator": regulator, "source": source,
+                                   "priority": priority, "frequency_type": frequency_type, "department": department,
+                                   "q": (q or "").strip() or None}, page, size)
+        linked(out["items"], who)
+        return out
+
+    @app.get("/v1/register/filters")
+    def register_filters(who: Caller = Depends(role("service"))):
+        return reader().filter_values()
 
     # ---------------------------------------------------------------------------------------------------------- #
     @app.post("/v1/feedback")

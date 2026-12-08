@@ -149,6 +149,20 @@ class SqlJobStore:
         self._run("UPDATE uc15.job SET saved_regulation_id = ?, saved_version_id = ? WHERE job_id = ?",
                   (regulation_id, version_id, job_id))
 
+    def latest_saved(self, caller: str, submitted_by: Optional[str], regulation_ids) -> dict:
+        """{saved regulation id: job id}: this caller's (and person's) newest finished, unarchived analysis with its
+        result, for each of these register regulations (the register's link to an analysis; tracker UC-15-T28)."""
+        ids = sorted({int(r) for r in regulation_ids if r is not None})
+        if not ids:
+            return {}
+        rows = self._run(
+            "SELECT saved_regulation_id, job_id FROM (SELECT saved_regulation_id, job_id, ROW_NUMBER() OVER "
+            "(PARTITION BY saved_regulation_id ORDER BY finished_at DESC, seq DESC) AS n FROM uc15.job "
+            "WHERE caller = ? AND ISNULL(submitted_by, '') = ? AND state = 'done' AND result IS NOT NULL "
+            f"AND archived_at IS NULL AND saved_regulation_id IN ({', '.join('?' * len(ids))})) z WHERE n = 1",
+            (caller, submitted_by or "", *ids), "all")
+        return {r[0]: r[1].strip() for r in rows}
+
     def owned(self, caller: str, submitted_by: Optional[str], archived: bool) -> list:
         """The caller's (and person's) jobs, newest first, without their results."""
         rows = self._select(_LIST_COLUMNS + ("CASE WHEN result IS NULL THEN 0 ELSE 1 END",),

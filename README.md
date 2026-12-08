@@ -410,6 +410,10 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 | `POST /v1/analyses/upload` | service | the same from a form (for a browser): `files` (one or more PDF / Word files, each one document labelled with its file name, names unique), optional `previous_files`, and the other fields as JSON in `request`; no `documents` there. Runs exactly the JSON path |
 | `GET /v1/analyses/{job_id}` | the key that started it | state (`queued`, `running`, `done`, `failed`, `cancelled`, `stopped`, `interrupted`), cost, calls; when done, `result` and `disclosure` |
 | `POST /v1/analyses/{job_id}/cancel` | the key that started it | queued: cancelled now; running: stops before its next model call |
+| `GET /v1/register/requirements` | service (and people with an analysis role) | the Requirement Register (storage on, else `503`): every **current** requirement across analysed regulations (its span not superseded), library and uploaded, in pages (`page`, `size` up to 200; `{total, page, size, items}`), sorted by regulation title then id. Filters: `regulation_id`, `regulator`, `source` (`library` / `upload`), `type`, `disposition`, `nature`, `review` (has review reasons), `q` (text in title or description; wildcards taken literally). Each row: the requirement, its regulation, the version it came in, its first current activity and how many it has, and `job_id`: **the caller's own** newest finished analysis of that regulation, or null |
+| `GET /v1/register/requirements/{id}` | same | one requirement in full (current or not: `current`, `superseded_in_version_id`), its current activities, and `job_id` |
+| `GET /v1/register/activities` | same | the Activity Register: every current activity under a current requirement, paged, with its requirement and regulation and `job_id`. Filters: `regulation_id`, `regulator`, `source`, `priority`, `frequency_type`, `department`, `q` |
+| `GET /v1/register/filters` | same | the values in the current register for the filter boxes: regulations (with requirement and activity counts), regulators, types, dispositions, natures, priorities, frequency types, departments |
 | `POST /v1/feedback` | client | `record_feedback`; the client and person come from the key, never the body |
 | `GET /v1/feedback?status=received` | reviewer | the review queue (storage on) |
 | `POST /v1/feedback/{id}/review` | reviewer | `accepted` / `rejected`, scope `client` / `general`; the reviewer is the key |
@@ -421,7 +425,8 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 - **People, through a gateway key:** a front end's gateway holds a `gateway` key and names the signed-in person in
   `X-User`, `X-Department` and `X-Roles` (header names in `api:`). A gateway request must name a person, and no other
   key's request may (`400`). A person may start, read and cancel their own analyses when one of their roles is listed
-  in `api.analysis_roles` (none by default); corrections, the review queue and pause stay closed to people for now.
+  in `api.analysis_roles` (none by default), and read the register (a regulation's requirements aren't one
+  person's; register reads aren't written to the audit log, as analysis reads aren't); corrections, the review queue and pause stay closed to people for now.
   Jobs record the person (`submitted_by`) and every audit entry names them beside the key. The request limit is per
   person; the daily cost cap stays per key, so it covers all of a gateway's people together.
 - **Reading a result in pages:** `GET /v1/analyses/{id}/requirements` (filters `q`, `disposition`, `type`, `review`,
@@ -447,7 +452,10 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   list or show it again; both are audited. Jobs keep their title, regulator, reference and version ID for the list.
 - **Jobs**, storage on: kept in `uc15.job` in UC-15's own database (`api/jobs_sqlserver.py`), with each key's
   daily spend and the pause switch. **Results are kept**: nothing is purged, so a finished result never answers
-  `410`. Several service processes can share it. Each job records the regulation and version it saved under.
+  `410`. Several service processes can share it. Each job records the regulation and version it saved under, which
+  is how the register links a row to the caller's own analysis.
+- **Register reads** (`storage/register.py`): read-only queries for the `/v1/register/...` routes, kept apart from
+  the save path; paging and filtering in SQL, every value a parameter.
   Storage off (development and tests): `api_data/jobs.sqlite3`, which the service creates itself; there results are
   deleted 7 days after the job finished (`result_days`), a machine caller's also 60 minutes after first collected,
   and past that reading one answers `410`; one service process only. Either way the documents are never kept: a
