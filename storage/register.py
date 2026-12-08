@@ -41,6 +41,9 @@ _ACT_COLUMNS = ("a.activity_id", "a.title", "a.description", "a.frequency", "a.f
                 "a.evidence_expected", "a.suggested_activity_type", "a.suggested_department", "a.review_reasons",
                 "r.requirement_id", "r.title AS requirement_title", "r.disposition") + _REGULATION
 
+_REQ_ORDER = "g.title, g.regulation_id, r.requirement_id"
+_ACT_ORDER = "g.title, g.regulation_id, r.requirement_id, a.activity_id"
+
 _JSON = {"review_reasons", "source_refs", "cross_references"}
 
 
@@ -107,10 +110,10 @@ class RegisterReader:
         return where, args
 
     # ---- requirements ----------------------------------------------------------------------------------------- #
-    def requirements(self, filters: dict, page: int, size: int) -> dict:
-        """Current requirements, filtered and paged; each with its first current activity and how many it has.
-        filters: regulation_id, regulator, source, type, disposition, nature, review (bool), q."""
-        where, args = self._common(filters, ("r.title", "r.description"))
+    @classmethod
+    def _requirement_query(cls, filters: dict) -> Tuple[tuple, str, List[str], list]:
+        """(columns, source, where, args) for current requirements under `filters`."""
+        where, args = cls._common(filters, ("r.title", "r.description"))
         for key, column in (("type", "t.name"), ("disposition", "r.disposition"), ("nature", "r.nature")):
             if filters.get(key) is not None:
                 where.append(f"{column} = ?")
@@ -124,11 +127,22 @@ class RegisterReader:
 OUTER APPLY (SELECT TOP 1 a.activity_id, a.title, a.priority, COUNT(*) OVER () AS n FROM uc15.Activity a
              JOIN uc15.ActivitySpan x ON x.activity_id = a.activity_id AND x.superseded_in_version_id IS NULL
              WHERE a.requirement_id = r.requirement_id ORDER BY a.activity_id) act"""
-        out = self._page(columns, source, where, args, "g.title, g.regulation_id, r.requirement_id", page, size)
-        for item in out["items"]:
+        return columns, source, where, args
+
+    @staticmethod
+    def _activity_headline(items: List[dict]) -> List[dict]:
+        for item in items:
             aid, title, priority = (item.pop(k) for k in ("activity_id", "activity_title", "activity_priority"))
             item["activity"] = {"activity_id": aid, "title": title, "priority": priority} if aid else None
             item["activity_count"] = item["activity_count"] or 0
+        return items
+
+    def requirements(self, filters: dict, page: int, size: int) -> dict:
+        """Current requirements, filtered and paged; each with its first current activity and how many it has.
+        filters: regulation_id, regulator, source, type, disposition, nature, review (bool), q."""
+        columns, source, where, args = self._requirement_query(filters)
+        out = self._page(columns, source, where, args, _REQ_ORDER, page, size)
+        self._activity_headline(out["items"])
         return out
 
     def requirement(self, requirement_id: int) -> Optional[dict]:
@@ -155,17 +169,38 @@ OUTER APPLY (SELECT TOP 1 a.activity_id, a.title, a.priority, COUNT(*) OVER () A
         return item
 
     # ---- activities ------------------------------------------------------------------------------------------- #
-    def activities(self, filters: dict, page: int, size: int) -> dict:
-        """Current activities, filtered and paged, each with its requirement and regulation.
-        filters: regulation_id, regulator, source, priority, frequency_type, department, q."""
-        where, args = self._common(filters, ("a.title", "a.description"))
+    @classmethod
+    def _activity_query(cls, filters: dict) -> Tuple[List[str], list]:
+        where, args = cls._common(filters, ("a.title", "a.description"))
         for key, column in (("priority", "a.priority"), ("frequency_type", "a.frequency_type"),
                             ("department", "a.suggested_department")):
             if filters.get(key) is not None:
                 where.append(f"{column} = ?")
                 args.append(filters[key])
-        return self._page(_ACT_COLUMNS, _ACT_FROM, where, args,
-                          "g.title, g.regulation_id, r.requirement_id, a.activity_id", page, size)
+        return where, args
+
+    def activities(self, filters: dict, page: int, size: int) -> dict:
+        """Current activities, filtered and paged, each with its requirement and regulation.
+        filters: regulation_id, regulator, source, priority, frequency_type, department, q."""
+        where, args = self._activity_query(filters)
+        return self._page(_ACT_COLUMNS, _ACT_FROM, where, args, _ACT_ORDER, page, size)
+
+    # ---- export ----------------------------------------------------------------------------------------------- #
+    def export(self, table: str, filters: dict, limit: int) -> Tuple[List[dict], bool]:
+        """Every row of one register table under `filters`, in page order, unpaged: (rows, over) where `over` means
+        more than `limit` rows match and none are returned (the caller asks for narrower filters)."""
+        if table == "requirements":
+            columns, source, where, args = self._requirement_query(filters)
+            order = _REQ_ORDER
+        else:
+            (where, args), columns, source, order = self._activity_query(filters), _ACT_COLUMNS, _ACT_FROM, _ACT_ORDER
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        with self._cursor() as cur:
+            cur.execute(f"SELECT TOP (?) {', '.join(columns)} {source}{clause} ORDER BY {order}", [limit + 1] + args)
+            items = self._rows(cur)
+        if len(items) > limit:
+            return [], True
+        return (self._activity_headline(items) if table == "requirements" else items), False
 
     # ---- filter values ---------------------------------------------------------------------------------------- #
     def filter_values(self) -> dict:

@@ -414,6 +414,7 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
 | `GET /v1/register/requirements/{id}` | same | one requirement in full (current or not: `current`, `superseded_in_version_id`), its current activities, and `job_id` |
 | `GET /v1/register/activities` | same | the Activity Register: every current activity under a current requirement, paged, with its requirement and regulation and `job_id`. Filters: `regulation_id`, `regulator`, `source`, `priority`, `frequency_type`, `department`, `q` |
 | `GET /v1/register/filters` | same | the values in the current register for the filter boxes: regulations (with requirement and activity counts), regulators, types, dispositions, natures, priorities, frequency types, departments |
+| `GET /v1/register/export` | same (the gateway asks for `UC15.ANALYSIS:EXPORT`) | one register table as a file: `table` (`requirements` / `activities`), `format` (`xlsx` / `csv` / `json`), and that table's list filters (the other table's are ignored). Every file carries the AI notice; Excel and CSV cells can't run as formulas; Excel adds an About sheet with the filters used. Over 10,000 matching rows is refused (`422`, narrow the filters). Each download is written to the audit log (`register_exported`, with its filters and row count) |
 | `POST /v1/feedback` | client | `record_feedback`; the client and person come from the key, never the body |
 | `GET /v1/feedback?status=received` | reviewer | the review queue (storage on) |
 | `POST /v1/feedback/{id}/review` | reviewer | `accepted` / `rejected`, scope `client` / `general`; the reviewer is the key |
@@ -426,7 +427,7 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   `X-User`, `X-Department` and `X-Roles` (header names in `api:`). A gateway request must name a person, and no other
   key's request may (`400`). A person may start, read and cancel their own analyses when one of their roles is listed
   in `api.analysis_roles` (none by default), and read the register (a regulation's requirements aren't one
-  person's; register reads aren't written to the audit log, as analysis reads aren't); corrections, the review queue and pause stay closed to people for now.
+  person's; register reads aren't written to the audit log, as analysis reads aren't; register downloads are, as analysis exports are); corrections, the review queue and pause stay closed to people for now.
   Jobs record the person (`submitted_by`) and every audit entry names them beside the key. The request limit is per
   person; the daily cost cap stays per key, so it covers all of a gateway's people together.
 - **Reading a result in pages:** `GET /v1/analyses/{id}/requirements` (filters `q`, `disposition`, `type`, `review`,

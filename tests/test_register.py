@@ -33,6 +33,17 @@ class FakeReader:
     def filter_values(self):
         return {"regulations": [{"regulation_id": 10}], "types": ["Reporting"]}
 
+    def export(self, table, filters, limit):
+        self.calls.append(("export", table, filters, limit))
+        if filters.get("regulator") == "BIG":
+            return [], True
+        if table == "activities":
+            return [{"activity_id": 5, "title": "Train staff", "regulation_title": "Reg B", "requirement_id": 2,
+                     "review_reasons": []}], False
+        return [{"requirement_id": 1, "title": "=HYPERLINK(\"x\")", "regulation_title": "Reg A", "regulator": "SBP",
+                 "activity": {"activity_id": 5, "title": "Train staff", "priority": "High"}, "activity_count": 2,
+                 "review_reasons": ["unclear actor", "no quote"], "needs_review": True}], False
+
 
 class FakeStore(JobStore):
     """The SQLite store plus latest_saved: regulation 10 has an analysis by person ali through the gateway key."""
@@ -58,7 +69,7 @@ def on(env, monkeypatch, tmp_path):  # noqa: F811
 def test_with_storage_off_the_register_answers_503(env):  # noqa: F811
     c = env["make"]()
     for path in ("/v1/register/requirements", "/v1/register/requirements/1", "/v1/register/activities",
-                 "/v1/register/filters"):
+                 "/v1/register/filters", "/v1/register/export"):
         r = c.get(path, headers=H(env, "uc2"))
         assert r.status_code == 503 and "needs storage on" in r.json()["error"], path
 
@@ -115,3 +126,54 @@ def test_who_may_read_the_register(on):
 
 def test_like_escapes_the_wildcards():
     assert register_mod.like("50%_[a]") == "%50[%][_][[]a]%"
+
+
+def test_export_sends_the_tables_own_filters_and_carries_the_notice(on, tmp_path):
+    import csv, io, json, openpyxl
+    from api import export as exports
+    c, reader = on["client"], on["reader"]
+    r = c.get("/v1/register/export", headers=P(on, "ali"),
+              params={"regulator": "SBP", "disposition": "OBL", "review": "true", "priority": "High", "q": " staff "})
+    assert r.status_code == 200, r.text
+    assert reader.calls[-1] == ("export", "requirements", {"regulation_id": None, "regulator": "SBP", "source": None,
+                                                           "q": "staff", "type": None, "disposition": "OBL",
+                                                           "nature": None, "review": True}, app_mod.EXPORT_LIMIT)
+    assert "Requirement%20Register%20" in r.headers["content-disposition"] and r.headers["content-disposition"].endswith(".xlsx")
+    book = openpyxl.load_workbook(io.BytesIO(r.content))
+    assert book.sheetnames == ["Requirement Register", "About"]
+    sheet = book["Requirement Register"]
+    assert sheet["A1"].value == exports.NOTICE
+    row = {h.value: v.value for h, v in zip(sheet[2], sheet[3])}
+    assert row["Title"] == '=HYPERLINK("x")' and sheet[3][5].data_type == "s"           # text, never a formula
+    assert row["Activity"] == "Train staff" and row["Activities"] == 2 and row["Review reasons"] == "unclear actor; no quote"
+    about = {a.value: b.value for a, b in book["About"].iter_rows()}
+    assert about["Exported by"] == "ali" and "regulator = SBP" in about["Filters"] and about["Rows"] == "1"
+
+    r = c.get("/v1/register/export", headers=P(on, "ali"),
+              params={"table": "activities", "format": "csv", "priority": "High", "disposition": "OBL"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert reader.calls[-1][1] == "activities" and reader.calls[-1][2]["priority"] == "High"
+    assert "disposition" not in reader.calls[-1][2]                                     # the other table's filter
+    lines = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
+    assert lines[0] == [exports.NOTICE] and lines[1][4] == "Activity ID" and lines[2][5] == "Train staff"
+
+    r = c.get("/v1/register/export", headers=P(on, "ali"), params={"format": "csv"})
+    assert "'=HYPERLINK" in r.content.decode("utf-8-sig")                               # CSV formula guard
+    body = json.loads(c.get("/v1/register/export", headers=P(on, "ali"), params={"format": "json"}).content)
+    assert body["notice"] == exports.NOTICE and body["register"] == "requirements" and len(body["items"]) == 1
+
+    events = [json.loads(line) for line in open(tmp_path / "audit.jsonl", encoding="utf-8")]
+    done = [e for e in events if e.get("event") == "register_exported"]
+    assert len(done) == 4 and done[0]["person"] == "ali" and done[0]["filters"]["regulator"] == "SBP"
+
+
+def test_export_over_the_limit_is_refused_and_bad_values_never_reach_the_reader(on):
+    c, reader = on["client"], on["reader"]
+    r = c.get("/v1/register/export", headers=P(on, "ali"), params={"regulator": "BIG"})
+    assert r.status_code == 422 and "narrow the filters" in r.json()["error"]
+    reader.calls.clear()
+    for params in ({"table": "both"}, {"format": "pdf"}, {"disposition": "MAYBE"}, {"q": "x" * 201}):
+        assert c.get("/v1/register/export", headers=P(on, "ali"), params=params).status_code == 422, params
+    assert not reader.calls
+    assert c.get("/v1/register/export").status_code == 401
+    assert c.get("/v1/register/export", headers=H(on, "bank-a")).status_code == 403

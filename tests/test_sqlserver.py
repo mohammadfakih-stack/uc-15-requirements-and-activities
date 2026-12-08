@@ -274,6 +274,13 @@ def test_the_register_reads_current_rows_with_filters_and_paging(storage_on, pro
     assert f"Reg {tag}" in values["regulators"]
     assert up not in {r["regulation_id"] for r in values["regulations"]}   # nothing saved under it yet
 
+    rows, over = reader.export("requirements", {"regulation_id": reg}, 1000)  # the export: the same rows, unpaged
+    assert not over and [r["requirement_id"] for r in rows] == ids and rows[0]["activity"] == first["activity"]
+    assert reader.export("requirements", {"regulation_id": reg}, len(ids) - 1) == ([], True)
+    assert reader.export("requirements", {"regulation_id": reg, "review": True}, 1000)[0].__len__() == flagged
+    rows, over = reader.export("activities", {"regulation_id": reg}, 1000)
+    assert not over and [x["activity_id"] for x in rows] == [x["activity_id"] for x in acts["items"]]
+
 
 # ---------------------------------------------------------------------------------------------------- the API --
 def test_an_api_run_on_sql_server_keeps_its_result_audit_and_register(storage_on, provider, tmp_path):
@@ -330,6 +337,9 @@ def test_an_api_run_on_sql_server_keeps_its_result_audit_and_register(storage_on
     rows = client.get("/v1/register/requirements", headers={"Authorization": f"Bearer {other}"},
                       params={"regulation_id": reg}).json()
     assert rows["total"] > 0 and all(i["job_id"] is None for i in rows["items"])
+    got = client.get("/v1/register/export", headers=h, params={"regulation_id": reg, "format": "csv"})
+    assert got.status_code == 200 and got.content.decode("utf-8-sig").startswith("Produced by AI models")
+    assert _sql("SELECT TOP 1 event FROM uc15.audit_event ORDER BY audit_id DESC", fetch="one")[0] == "register_exported"
     client.close()
     again = make()                                                     # a restart: the history is all still there
     assert {r["job_id"] for r in again.get("/v1/analyses", headers=h).json()["analyses"]} >= {lib, up}

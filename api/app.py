@@ -17,6 +17,7 @@
                                         its caller  a finished result in pages of 50 ({total, page, size, items}),
                                                     one requirement with its source text, flags, section status
     GET  /v1/register/requirements[/{id}] | /activities | /filters
+    GET  /v1/register/export?table=requirements|activities&format=xlsx|csv|json[&filters]
                                         service     the Requirement and Activity Register: every current requirement
                                                     and activity across analysed regulations, paged and filtered,
                                                     each with the caller's own latest analysis (storage on; B1)
@@ -169,6 +170,7 @@ def _disclosure(result: dict) -> dict:
 
 
 PAGE, MAX_PAGE = 50, 200                             # rows a page, as UC-108's item lists
+EXPORT_LIMIT = 10_000                                # rows in one register download; more asks for narrower filters
 ACTIVITY_DAYS, ACTIVITY_MAX = 7, 30                  # the recent-activity feed, as UC-108's /check-activity
 
 
@@ -690,6 +692,42 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
     @app.get("/v1/register/filters")
     def register_filters(who: Caller = Depends(role("service"))):
         return reader().filter_values()
+
+    @app.get("/v1/register/export")
+    def register_export(request: Request, table: Literal["requirements", "activities"] = "requirements",
+                        format: Literal["xlsx", "csv", "json"] = "xlsx",
+                        regulation_id: Optional[int] = None, regulator: Text = Query(None, max_length=300),
+                        source: Source = None, type: Text = Query(None, max_length=100),
+                        disposition: Disposition = None, nature: Nature = None, review: Optional[bool] = None,
+                        priority: Text = Query(None, max_length=50), frequency_type: FrequencyType = None,
+                        department: Text = Query(None, max_length=255), q: Text = Query(None, max_length=200),
+                        who: Caller = Depends(role("service"))):
+        """One register table as a file, under the same filters as its list route (the other table's filters are
+        ignored), with the AI notice. Refused over EXPORT_LIMIT rows, so a file never grows without bound."""
+        common = {"regulation_id": regulation_id, "regulator": regulator, "source": source, "q": (q or "").strip() or None}
+        extra = ({"type": type, "disposition": disposition, "nature": nature, "review": review} if table == "requirements"
+                 else {"priority": priority, "frequency_type": frequency_type, "department": department})
+        filters = {**common, **extra}
+        items, over = reader().export(table, filters, EXPORT_LIMIT)
+        if over:
+            raise HTTPException(422, f"over {EXPORT_LIMIT} rows match; narrow the filters to export")
+        used = {k: v for k, v in filters.items() if v is not None}
+        now = _now()
+        if format == "xlsx":
+            about = [("Register", exports.REGISTER_TITLE[table]),
+                     ("Filters", "; ".join(f"{k} = {v}" for k, v in used.items()) or "none"),
+                     ("Rows", str(len(items))), ("Exported at", now), ("Exported by", who.user or who.name),
+                     ("Format version", str(exports.FORMAT_VERSION))]
+            data = exports.register_xlsx(items, table, about)
+        elif format == "csv":
+            data = exports.register_csv(items, table)
+        else:
+            data = exports.register_json(items, table, {"exported_at": now, "filters": used})
+        audit.write("register_exported", caller=who.name, person=who.user, table=table, format=format, filters=used,
+                    rows=len(items), request_id=request.state.request_id)
+        return Response(content=data, media_type=exports.MEDIA[format],
+                        headers={"Content-Disposition": exports.disposition(
+                            exports.register_file_name(table, format, now[:10]))})
 
     # ---------------------------------------------------------------------------------------------------------- #
     @app.post("/v1/feedback")

@@ -1,5 +1,6 @@
 """A finished result as a file to download (A9): Excel (requirements, activities, about), CSV (one table) or JSON
-(the full result, versioned). Every file says it was produced by AI, added here by code whatever the format.
+(the full result, versioned). The register (suite plan F7) downloads the same way, one table per file, with the
+regulation on every row. Every file says it was produced by AI, added here by code whatever the format.
 
 Cell text comes from regulations and model output, so nothing in it may run as a formula when the file is opened:
 Excel cells are always stored as text, and a CSV cell starting with = + - @ (or a tab or carriage return) gets a
@@ -28,6 +29,24 @@ ACTIVITY_COLUMNS = [
     ("Priority", "priority"), ("Frequency", "frequency"), ("Frequency type", "frequency_type"),
     ("Evidence expected", "evidence_expected"), ("Needs review", "needs_manual_review"), ("Why not", "why_not")]
 TABLES = {"requirements": REQUIREMENT_COLUMNS, "activities": ACTIVITY_COLUMNS}
+
+_REGULATION_COLUMNS = [("Regulation", "regulation_title"), ("Regulator", "regulator"),
+                       ("Regulation reference", "regulation_reference"), ("Source", "regulation_source")]
+REGISTER_COLUMNS = {
+    "requirements": _REGULATION_COLUMNS + [
+        ("Requirement ID", "requirement_id"), ("Title", "title"), ("Description", "description"),
+        ("Disposition", "disposition"), ("Disposition reason", "disposition_reason"), ("Type", "type"),
+        ("Nature", "nature"), ("Actor", "actor"), ("Condition", "condition"), ("Source reference", "source_reference"),
+        ("In the register since version", "introduced_in_version_id"), ("Publication date", "publication_date"),
+        ("Activity", "activity_title"), ("Activity priority", "activity_priority"), ("Activities", "activity_count"),
+        ("Needs review", "needs_review"), ("Review reasons", "review_reasons"), ("Found by", "found_by")],
+    "activities": _REGULATION_COLUMNS + [
+        ("Activity ID", "activity_id"), ("Title", "title"), ("Description", "description"),
+        ("Department", "suggested_department"), ("Activity type", "suggested_activity_type"), ("Priority", "priority"),
+        ("Frequency", "frequency"), ("Frequency type", "frequency_type"), ("Evidence expected", "evidence_expected"),
+        ("Requirement ID", "requirement_id"), ("Requirement", "requirement_title"), ("Disposition", "disposition"),
+        ("Needs review", "needs_review"), ("Review reasons", "review_reasons")]}
+REGISTER_TITLE = {"requirements": "Requirement Register", "activities": "Activity Register"}
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -54,17 +73,15 @@ def has_activities(result: dict) -> bool:
     return "activities" in result
 
 
-def to_xlsx(result: dict, about: List[Tuple[str, str]]) -> bytes:
+def _workbook(tables: List[Tuple[str, List[str], List[list]]], about: List[Tuple[str, str]]) -> bytes:
+    """A workbook with one sheet per (name, headings, rows), each under the notice, then the About sheet."""
     import openpyxl
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
     book = openpyxl.Workbook()
     book.remove(book.active)
-    for table in ("requirements", "activities"):
-        if table == "activities" and not has_activities(result):
-            continue
-        sheet = book.create_sheet(table.capitalize())
-        headings, data = rows(result, table)
+    for name, headings, data in tables:
+        sheet = book.create_sheet(name)
         sheet.append([NOTICE])
         sheet["A1"].font = Font(italic=True)
         sheet.append(headings)
@@ -90,8 +107,13 @@ def to_xlsx(result: dict, about: List[Tuple[str, str]]) -> bytes:
     return out.getvalue()
 
 
-def to_csv(result: dict, table: str) -> bytes:
-    headings, data = rows(result, table)
+def to_xlsx(result: dict, about: List[Tuple[str, str]]) -> bytes:
+    tables = [(table.capitalize(), *rows(result, table)) for table in ("requirements", "activities")
+              if table == "requirements" or has_activities(result)]
+    return _workbook(tables, about)
+
+
+def _csv(headings: List[str], data: List[list]) -> bytes:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\r\n")
     writer.writerow([NOTICE])
@@ -101,9 +123,41 @@ def to_csv(result: dict, table: str) -> bytes:
     return ("﻿" + out.getvalue()).encode("utf-8")
 
 
+def to_csv(result: dict, table: str) -> bytes:
+    return _csv(*rows(result, table))
+
+
 def to_json(result: dict, job: dict, disclosure: dict) -> bytes:
     return json.dumps({"format_version": FORMAT_VERSION, "job": job, "disclosure": disclosure, "result": result},
                       ensure_ascii=False, indent=1, default=str).encode("utf-8")
+
+
+def register_rows(items: List[dict], table: str) -> Tuple[List[str], List[list]]:
+    """(headings, rows) of a register table; a requirement's activity headline is flattened into its row."""
+    columns = REGISTER_COLUMNS[table]
+    flat = []
+    for item in items:
+        activity = item.get("activity") or {}
+        flat.append({**item, "activity_title": activity.get("title"), "activity_priority": activity.get("priority"),
+                     "review_reasons": "; ".join(item.get("review_reasons") or [])})
+    return [h for h, _ in columns], [[_value(item.get(k)) for _, k in columns] for item in flat]
+
+
+def register_xlsx(items: List[dict], table: str, about: List[Tuple[str, str]]) -> bytes:
+    return _workbook([(REGISTER_TITLE[table], *register_rows(items, table))], about)
+
+
+def register_csv(items: List[dict], table: str) -> bytes:
+    return _csv(*register_rows(items, table))
+
+
+def register_json(items: List[dict], table: str, about: dict) -> bytes:
+    return json.dumps({"format_version": FORMAT_VERSION, "notice": NOTICE, "register": table, **about, "items": items},
+                      ensure_ascii=False, indent=1, default=str).encode("utf-8")
+
+
+def register_file_name(table: str, fmt: str, day: str) -> str:
+    return f"{REGISTER_TITLE[table]} {day}.{fmt}"
 
 
 def file_name(title: Optional[str], job_id: str, fmt: str, table: Optional[str] = None) -> str:
