@@ -2,6 +2,7 @@
 
     GET  /v1/health                     anyone      up, and whether the kill switch is on
     GET  /v1/about                      any key     prompt versions, catalogue models, the default model
+    GET  /v1/options                    service     the approved models a person may pick per analysis (B3)
     POST /v1/analyses                   service     start a job (202 + job_id); Idempotency-Key honoured
     POST /v1/analyses/upload            service     the same from a form: PDF / Word files (`files`, optional
                                                     `previous_files`) and the other fields as JSON (`request`)
@@ -103,6 +104,9 @@ class AnalysisRequest(_Strict):
     reanalyse: bool = False
     layers: Literal["full", "requirements"] = "full"
     client_document: bool = Field(False, description="a client's own document: local models only")
+    # plan item B3: a shortlist entry from GET /v1/options (config/llm.yml `options`), never a free model name
+    extractor: Optional[str] = Field(None, max_length=100, description="the extractor option; activities follow it")
+    reviewer: Optional[str] = Field(None, max_length=100, description="the reviewer option, another model family")
 
 
 class FeedbackRequest(_Strict):
@@ -199,6 +203,46 @@ def _by_regulation(jobs: list) -> list:
         if key is not None:
             seen[key] = row
     return rows
+
+
+def _choice(extractor: Optional[str], reviewer: Optional[str]) -> Optional[dict]:
+    """The shortlist options a request picked (plan item B3), checked before any job exists: `None` when it picked
+    none (config/llm.yml's steps run, as before). Activities follow the extractor; the reviewer must be another
+    family, and when only the extractor is picked it is the default reviewer, or else the first of another family."""
+    if extractor is None and reviewer is None:
+        return None
+    from processor import llm_config
+    options = llm_config.get_config().options
+    if not options:
+        raise HTTPException(422, "this service offers no model options")
+    pick = lambda role, name: next((o for o in options[role] if o.model == name), None)
+    names = lambda role: ", ".join(o.model for o in options[role])
+    e = pick("extractors", extractor) if extractor else next(o for o in options["extractors"] if o.default)
+    if e is None:
+        raise HTTPException(422, f"extractor {extractor!r} is not an offered option ({names('extractors')})")
+    if reviewer:
+        r = pick("reviewers", reviewer)
+        if r is None:
+            raise HTTPException(422, f"reviewer {reviewer!r} is not an offered option ({names('reviewers')})")
+        if r.family == e.family:
+            raise HTTPException(422, f"the reviewer must be from another model family than the extractor "
+                                     f"({r.model} and {e.model} are both {e.family})")
+    else:
+        others = [o for o in options["reviewers"] if o.family != e.family]
+        r = next((o for o in others if o.default), others[0] if others else None)
+        if r is None:
+            raise HTTPException(422, f"no offered reviewer is from another family than {e.model}")
+    from processor.activity_analyzer import STEPS as ACTIVITY_STEPS
+    from processor.requirement_analyzer import STEPS as REQUIREMENT_STEPS
+    model = {step: e.model for step in REQUIREMENT_STEPS + ACTIVITY_STEPS}
+    model["req-review"] = r.model
+    return {"model": model, "review_labels": r.label_flags,
+            "record": {"extractor": e.model, "reviewer": r.model, "reviewer_label_flags": r.label_flags}}
+
+
+def _option_rows(options: list) -> list:
+    return [{"model": o.model, "label": o.label, "tier": o.tier, "family": o.family, "default": o.default,
+             **({"label_flags": o.label_flags} if not o.label_flags else {})} for o in options]
 
 
 def _page(rows: list, page: int, size: int) -> dict:
@@ -363,6 +407,15 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
         return {"service": "uc15", "api_version": "1", "prompt_versions": versions,
                 "models": sorted(cfg.models), "default_model": cfg.default, "storage": uc15.storage_enabled()}
 
+    @app.get("/v1/options")
+    def model_options(who: Caller = Depends(role("service"))):
+        """The approved models a person may pick for an analysis (plan item B3). Empty lists: no choice offered."""
+        from processor import llm_config
+        options = llm_config.get_config().options
+        return {"extractors": _option_rows(options.get("extractors", [])),
+                "reviewers": _option_rows(options.get("reviewers", [])),
+                "rules": {"activities": "follow the extractor", "reviewer": "another model family than the extractor"}}
+
     @app.post("/v1/analyses", status_code=202)
     def start_analysis(body: AnalysisRequest, request: Request, who: Caller = Depends(role("service")),
                        idempotency_key: Optional[str] = Header(None, max_length=200)):
@@ -420,6 +473,7 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
             raise HTTPException(429, "this key's daily cost cap is reached")
         documents = _library_documents(body.documents, s)
         previous = _library_documents(body.previous_documents, s) if body.previous_documents is not None else None
+        chosen = _choice(body.extractor, body.reviewer)       # a bad pick is refused before any job exists
         fingerprint = _fingerprint(body.model_dump())
         if body.regulation_id is not None and not idempotency_key:
             running = store.active_for_regulation(body.regulation_id)
@@ -454,15 +508,23 @@ def create_app(overrides: Optional[dict] = None) -> FastAPI:
                       version_id=version_id, previous_documents=previous, reanalyse=body.reanalyse,
                       **meta)
 
+        if chosen:
+            common.update(model=chosen["model"], review_labels=chosen["review_labels"])
+
         def work(hooks: dict) -> dict:
             if body.layers == "requirements":
-                return uc15.analyze_requirements(documents, hooks=hooks, **common)
-            return uc15.analyze(documents, selection=body.selection, hooks=hooks, **common)
+                result = uc15.analyze_requirements(documents, hooks=hooks, **common)
+            else:
+                result = uc15.analyze(documents, selection=body.selection, hooks=hooks, **common)
+            if chosen:
+                result["options"] = chosen["record"]           # which shortlist entries ran (B3)
+            return result
 
         audit.write("job_submitted", job_id=job["job_id"], caller=who.name, person=who.user,
                     request_id=request.state.request_id,
                     kind=body.layers, input_sha256=fingerprint, regulation_id=body.regulation_id,
-                    version_id=body.version_id, documents=len(body.documents), client_document=body.client_document)
+                    version_id=body.version_id, documents=len(body.documents), client_document=body.client_document,
+                    options=chosen["record"] if chosen else None)
         runner.submit(job["job_id"], who, request.state.request_id, work, body.regulation_id, body.client_document)
         return {**store.public(job), "poll": f"/v1/analyses/{job['job_id']}"}
 

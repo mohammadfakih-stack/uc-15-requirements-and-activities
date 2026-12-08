@@ -57,11 +57,28 @@ class Model:
 
 
 @dataclass
+class Option:
+    """One shortlist entry a person may pick (plan item B3): a catalogue model offered as an extractor or a reviewer."""
+    model: str
+    label: str
+    tier: str = "standard"
+    default: bool = False
+    label_flags: bool = True       # a reviewer's label disagreements flag rows (off for gemma-4-31b, 2026-11-29)
+    family: str = ""
+
+
+_OPTION_KEYS = {"model", "label", "tier", "default", "label_flags"}
+OPTION_ROLES = ("extractors", "reviewers")
+
+
+@dataclass
 class LLMConfig:
     providers: Dict[str, Provider]
     models: Dict[str, Model]
     steps: Dict[str, str]
     from_file: bool
+    # the approved shortlist people may choose from, by role; empty: no choice is offered (plan item B3)
+    options: Dict[str, list] = field(default_factory=dict)
 
     @property
     def default(self) -> str:
@@ -150,7 +167,30 @@ def _from_file(path: str) -> LLMConfig:
         if name not in models:
             raise ValueError(f"{where} steps.{step}: {name!r} is not in models")
 
-    return LLMConfig(providers=providers, models=models, steps=dict(steps), from_file=True)
+    options = {}
+    for role, entries in (raw.get("options") or {}).items():
+        if role not in OPTION_ROLES:
+            raise ValueError(f"{where} options.{role}: unknown role (use {', '.join(OPTION_ROLES)})")
+        out = []
+        for i, o in enumerate(entries or []):
+            _unknown(f"{where} options.{role}[{i}]", o, _OPTION_KEYS)
+            if o.get("model") not in models:
+                raise ValueError(f"{where} options.{role}[{i}]: {o.get('model')!r} is not in models")
+            if not o.get("label"):
+                raise ValueError(f"{where} options.{role}[{i}]: label is required")
+            out.append(Option(**o, family=family(models[o["model"]])))
+        if sum(o.default for o in out) != 1:
+            raise ValueError(f"{where} options.{role}: exactly one entry must be the default")
+        options[role] = out
+    if options and set(options) != set(OPTION_ROLES):
+        raise ValueError(f"{where} options: list both {' and '.join(OPTION_ROLES)}")
+
+    return LLMConfig(providers=providers, models=models, steps=dict(steps), from_file=True, options=options)
+
+
+def family(model: Model) -> str:
+    """A model's family: the maker in its id (deepseek, qwen, google, mistralai). The reviewer must differ."""
+    return model.id.split("/")[0].casefold()
 
 
 _config: Optional[LLMConfig] = None

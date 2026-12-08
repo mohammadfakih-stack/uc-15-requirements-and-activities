@@ -917,7 +917,7 @@ class RequirementAnalyzer:
 
     def __init__(self, model=None, max_workers: int = 4,
                  deterministic: Optional[bool] = None, reviewer: Optional[str] = None,
-                 examples: Optional[Dict[str, List[dict]]] = None):
+                 examples: Optional[Dict[str, List[dict]]] = None, review_labels: bool = True):
         """model: one model for every step, {step: model} overrides, or None for config/llm.yml.
         Feedback loop 1 always runs, as part of the process (the user, 2026-11-22): the gap check (1A, CHG-027) asks
         again about 'shall/must' sentences that gave no requirement, and a reviewer model (1B, CHG-029) reads every
@@ -925,7 +925,11 @@ class RequirementAnalyzer:
         else config/llm.yml's steps.req-review, else REVIEWER_MODEL. It is never the extractor's model by default,
         even when one model is given for every step.
         examples (CHG-031): accepted corrections to show the model, {"extraction": [...], "classification": [...]}
-        (processor/feedback.prompt_examples); fenced like any outside text."""
+        (processor/feedback.prompt_examples); fenced like any outside text.
+        review_labels=False (plan item B3): the reviewer's label disagreements are counted (review["label_off"])
+        but flag nothing, for a reviewer offered with its label flags off (gemma-4-31b); its additions, quote checks
+        and "not a requirement" flags still apply."""
+        self.review_labels = review_labels
         self.examples = {k: list(v) for k, v in (examples or {}).items() if v}
         self.max_workers = max_workers
         self._gap: dict = {}
@@ -1001,7 +1005,7 @@ class RequirementAnalyzer:
                      "not_requirement": [], "already_found": [], "unanswered": 0, "failed_sections": []}
         self._review = {"sections": 0, "shown": 0, "added": 0, "already_found": 0, "filtered": [],
                         "possible_restatement": [], "requests": [],
-                        "rejected": 0, "not_requirement": [], "label": [], "failed_sections": []}
+                        "rejected": 0, "not_requirement": [], "label": [], "label_off": 0, "failed_sections": []}
         if not requirement_types:
             raise ValueError("requirement_types must be non-empty -- fetch it "
                               "from MSSQLRepository.get_requirement_types() "
@@ -1765,6 +1769,9 @@ Schema: {{"g":[{{"i":"","r":true,"t":"","s":"","a":"","n":"","c":"","x":[],"p":"
                 self._review["not_requirement"].append(entry)
                 add_reasons(target, [f"reviewer: not a requirement ({reason})" if reason
                                      else "reviewer: not a requirement"])
+                continue
+            if not self.review_labels:                     # offered with its label flags off (B3)
+                self._review["label_off"] += 1
                 continue
             changes = {}
             if a.get("d") in _DISPOSITIONS and a["d"] != target.get("disposition"):

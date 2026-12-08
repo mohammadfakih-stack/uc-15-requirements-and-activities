@@ -130,7 +130,7 @@ def analyze_requirements(documents: List[Dict[str, str]], requirement_types: Opt
                          storage: Optional[Storage] = None, regulation_id: Optional[int] = None,
                          version_id: Optional[int] = None,
                          previous_documents: Optional[List[Dict[str, str]]] = None,
-                         reanalyse: bool = False, hooks: Optional[dict] = None) -> dict:
+                         reanalyse: bool = False, hooks: Optional[dict] = None, review_labels: bool = True) -> dict:
     """The requirement layer. Returns RequirementAnalyzer.extract_and_classify's result,
     with "status" and "failed" (CHG-012). documents: [{"source_document": label, "text": text}];
     previous_documents: the version these replace, same shape (CHG-019). requirement_types: None reads the
@@ -141,7 +141,7 @@ def analyze_requirements(documents: List[Dict[str, str]], requirement_types: Opt
     examples = None                          # CHG-031: accepted general corrections shown to the model
     if storage is not None and regulation_id is not None and hasattr(storage, "example_corrections"):
         examples = fb.prompt_examples(storage.example_corrections(regulation_id))
-    ra = RequirementAnalyzer(model=_model(model, storage), examples=examples)
+    ra = RequirementAnalyzer(model=_model(model, storage), examples=examples, review_labels=review_labels)
     stored = None
     _hook(ra, storage, "requirements", regulation_id, version_id, hooks)
     if storage:
@@ -180,7 +180,7 @@ def analyze(documents: List[Dict[str, str]], requirement_types: Optional[List[st
             previous_documents: Optional[List[Dict[str, str]]] = None,
             reanalyse: bool = False, selection: bool = False,
             feedback: Optional[list] = None, client: str = "", person: str = "",
-            hooks: Optional[dict] = None) -> dict:
+            hooks: Optional[dict] = None, review_labels: bool = True) -> dict:
     """Both layers, then the save when there is storage. Returns {"status", "failed"
     (both layers' failures, CHG-012), "requirements", "activities", "chunk_texts",
     "duplicate_check", "flagged_sections" (CHG-014), "sections" (CHG-019), "reading" (how each document was
@@ -222,7 +222,8 @@ def analyze(documents: List[Dict[str, str]], requirement_types: Optional[List[st
     stage_a = analyze_requirements(documents, requirement_types, document_title=document_title,
                                    regulator=regulator, reference=reference,
                                    publication_date=publication_date, model=model,
-                                   previous_documents=previous_documents, reanalyse=reanalyse, **ids)
+                                   previous_documents=previous_documents, reanalyse=reanalyse,
+                                   review_labels=review_labels, **ids)
     if checked is not None:
         stage_a = fb.apply(stage_a, feedback, client=client, person=person, requirement_types=requirement_types,
                            kinds=fb.REQUIREMENT_KINDS, _validated=checked)

@@ -46,6 +46,53 @@ models:
     id: mistralai/mistral-small-3.2-24b-instruct
     context_length: 131072
     json_mode: true
+    pin:                                  # a host per option (MODEL_OPTIONS_PLAN.md: the reviewer had none)
+      provider: {order: [DeepInfra, Parasail], allow_fallbacks: false, quantizations: [fp8, bf16]}
+  # The shortlist's other models (MODEL_OPTIONS_PLAN.md §4c, screened and tested 2026-11-26), each pinned to fp8 hosts
+  # (or its only host) that take JSON replies.
+  deepseek-v4.1-flash-1017:
+    provider: openrouter
+    id: deepseek/deepseek-v4.1-flash-1017
+    context_length: 1048576
+    json_mode: true
+    strip_think: true
+    request_extra:
+      reasoning: {enabled: false}
+    pin:
+      provider: {order: [DeepInfra, SiliconFlow], allow_fallbacks: false, quantizations: [fp8]}
+  qwen3.7-plus:
+    provider: openrouter
+    id: qwen/qwen3.7-plus
+    context_length: 1000000
+    json_mode: true
+    strip_think: true
+    request_extra:
+      reasoning: {enabled: false}
+    pin:
+      provider: {order: [Alibaba], allow_fallbacks: false}
+  gemma-4-31b:
+    provider: openrouter
+    id: google/gemma-4-31b-it
+    context_length: 262144
+    json_mode: true
+    strip_think: true
+    pin:
+      provider: {order: [DeepInfra, Parasail], allow_fallbacks: false, quantizations: [fp8]}
+
+# The approved models a person may pick per analysis (plan item B3; the user's answers 2026-11-29): three extractors,
+# two reviewers. Activities follow the extractor; the reviewer must be another model family (checked). Tiers:
+# standard (meets the default bar), assisted (meets the local-option bar: finds about 85% of what the default finds,
+# so review matters more), alternative. gemma-4-31b is offered with its label flags off (its label disagreements are
+# often debatable); its additions, quote checks and "not a requirement" flags still apply. Leave `options` out to
+# offer no choice.
+options:
+  extractors:
+    - {model: deepseek-v3.2, label: DeepSeek V3.2, tier: standard, default: true}
+    - {model: deepseek-v4.1-flash-1017, label: DeepSeek V4.1 Flash, tier: assisted}
+    - {model: qwen3.7-plus, label: Qwen 3.7 Plus, tier: assisted}
+  reviewers:
+    - {model: mistral-small-3.2-24b, label: Mistral Small 3.2, tier: standard, default: true}
+    - {model: gemma-4-31b, label: Gemma 4 31B, tier: alternative, label_flags: false}
 
 steps:
   default: deepseek-v3.2

@@ -109,6 +109,18 @@ def test_not_a_requirement_and_label_disagreements_flag_the_row_and_change_nothi
     assert out["review"]["label"][0]["disposition"] == {"found": "OBL", "reviewer": "INFO"}
 
 
+def test_a_reviewer_offered_with_label_flags_off_flags_no_labels_but_keeps_the_rest(provider):
+    # plan item B3: gemma-4-31b is offered with its label flags off (the user, 2026-11-29)
+    provider(review=lambda p: {"f": [
+        {"k": "not_requirement", "i": _id(p, REPORT), "w": "a heading"},
+        {"k": "label", "i": _id(p, RECORDS), "d": "INFO", "y": "Data Retention", "w": "background"}]})
+    out = _run(review_labels=False)
+    rows = {r["description"]: r for r in out["requirements"]}
+    assert rows[REPORT]["needs_manual_review"] is True                     # "not a requirement" still flags
+    assert not rows[RECORDS].get("needs_manual_review") and not rows[RECORDS].get("review_reasons")
+    assert out["review"]["label"] == [] and out["review"]["label_off"] == 1
+
+
 def test_answers_outside_the_lists_or_for_unknown_rows_are_rejected(provider):
     provider(review=lambda p: {"f": [
         {"k": "label", "i": _id(p, REPORT), "d": "MAYBE", "y": "Invented type"},
