@@ -1722,8 +1722,10 @@ Schema: {{"g":[{{"i":"","r":true,"t":"","s":"","a":"","n":"","c":"","x":[],"p":"
             reason = c.text(a.get("w"), "reason", 300)
             if kind == "missed":
                 row = {k: v for k, v in _check_statement(a).items() if k not in ("k", "w", "i")}
+                # the section's own reference, not the reviewer's: it is shown only the section's text, so its
+                # guess can be the fence's tag name (seen 8 Dec: "document_2fa400")
                 row.update(chunk_id=chunk_id, source_document=document or "main_body", language=language,
-                           found_by="review")
+                           found_by="review", s=reference or row.get("s", ""))
                 _anchor_quotes([row], {chunk_id: chunk})
                 if not (row["quote_verified"] and row["t"].strip()):
                     self._review["rejected"] += 1          # not grounded in the section's own text

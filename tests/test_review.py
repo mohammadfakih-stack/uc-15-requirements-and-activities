@@ -228,3 +228,13 @@ def test_an_addition_from_a_sentence_that_already_gave_a_requirement_is_kept_and
     assert flagged["needs_manual_review"] is True and "possible restatement" in flagged["review_reasons"][-1]
     assert not any("possible restatement" in x for x in rows[TEST].get("review_reasons", []))
     assert [p["same_sentence_as"] for p in out["review"]["possible_restatement"]] == [["R0001"]]
+
+
+def test_a_reviewer_addition_takes_its_sections_own_reference_not_the_reviewers_guess(provider):
+    # 8 Dec: the reviewer sees only the section's text in a fence, and gave the fence's tag name as the reference
+    guess = dict(_missed(TEST), s="document_2fa400")
+    provider(review=lambda p: {"f": [guess]})
+    out = _run()
+    row = next(r for r in out["requirements"] if r.get("found_by") == "review")
+    assert row["source_reference"] == "Article 1" == row["source_refs"][0]["source_reference"]
+    assert {r["source_reference"] for r in out["requirements"]} == {"Article 1"}      # as the extractor's rows
