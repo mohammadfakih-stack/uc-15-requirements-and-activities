@@ -431,6 +431,9 @@ venv/Scripts/python.exe -m uvicorn api.app:create_app --factory --port 8015    #
   person's; register reads aren't written to the audit log, as analysis reads aren't; register downloads are, as analysis exports are); corrections, the review queue and pause stay closed to people for now.
   Jobs record the person (`submitted_by`) and every audit entry names them beside the key. The request limit is per
   person; the daily cost cap stays per key, so it covers all of a gateway's people together.
+- **Front-end developers running UC-15 behind the suite gateway:** see compliance-suite-gateway
+  `docs/FRONTEND_NOTES.md`, "Running UC-15 on your own machine": each machine makes its own `gateway` key, how to
+  tell a key mismatch from a sign-in problem, and what works without the OpenRouter key.
 - **Reading a result in pages:** `GET /v1/analyses/{id}/requirements` (filters `q`, `disposition`, `type`, `review`,
   `document`), `/requirements/{local_id}` (one requirement with its activity and source text), `/activities`
   (filters `needed`, default true, `priority`, `frequency_type`, `department`), `/flags` and `/sections`. Lists come
